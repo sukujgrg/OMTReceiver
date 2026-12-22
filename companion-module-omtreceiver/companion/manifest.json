@@ -1,0 +1,34 @@
+{
+  "id": "omtreceiver",
+  "name": "OMT Receiver (Apple TV)",
+  "shortname": "OMT Receiver",
+  "description": "Control the OMT Receiver Apple TV clean-feed program bus over the local network.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "git+https://github.com/sukujgrg/OMTReceiver.git",
+  "bugs": "https://github.com/sukujgrg/OMTReceiver/issues",
+  "maintainers": [
+    {
+      "name": "sukujgrg"
+    }
+  ],
+  "runtime": {
+    "type": "node22",
+    "api": "nodejs-ipc",
+    "apiVersion": "2.2.0",
+    "entrypoint": "../src/main.js"
+  },
+  "legacyIds": [],
+  "manufacturer": "Open Media Transport",
+  "products": [
+    "OMT Receiver (Apple TV)"
+  ],
+  "keywords": [
+    "OMT",
+    "Open Media Transport",
+    "Apple TV",
+    "tvOS",
+    "Video"
+  ],
+  "type": "connection"
+}

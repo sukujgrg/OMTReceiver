@@ -5,12 +5,35 @@ import UIKit
 struct ReceiverRootView: View {
     @ObservedObject var receiver: ReceiverSession
     @ObservedObject var discovery: OMTDiscovery
-    @StateObject private var sourcePreferences = ReceiverSourcePreferences()
+    @ObservedObject var controlServer: ReceiverControlServer
     @AppStorage("manualSourceAddress") private var address = ""
     @State private var manualError: String?
-    @State private var showingManualEntry = false
-    @State private var showingInformation = false
     @FocusState private var videoFocused: Bool
+
+    private var listedSources: [OMTSource] {
+        var unique = Dictionary(discovery.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if let current = receiver.program.source, unique[current.id] == nil {
+            unique[current.id] = current
+        }
+        return unique.values.sorted { lhs, rhs in
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+    }
+
+    private var manualEntryBinding: Binding<Bool> {
+        Binding(
+            get: { receiver.presentation == .manualEntry },
+            set: { if !$0 { receiver.closeManualEntry() } }
+        )
+    }
+
+    private var informationBinding: Binding<Bool> {
+        Binding(
+            get: { receiver.presentation == .information },
+            set: { if !$0 { receiver.closeInformation() } }
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -19,73 +42,26 @@ struct ReceiverRootView: View {
                 .ignoresSafeArea()
                 .accessibilityLabel("OMT video output")
 
-            if receiver.hasSelection && receiver.overlay == .hidden {
+            if receiver.presentation == .cleanFeed {
                 Color.clear
                     .ignoresSafeArea()
                     .focusable()
                     .focused($videoFocused)
                     .focusEffectDisabled()
-                    .accessibilityLabel("\(receiver.status). Press Back to choose a source.")
-                    .accessibilityIdentifier(receiver.isPlaying ? "fullscreen-video" : "connecting-video")
-                    .onTapGesture { receiver.revealSources() }
+                    .accessibilityLabel("\(receiver.program.statusText). Press Back to open controls.")
+                    .accessibilityIdentifier("fullscreen-video")
                     .onAppear { videoFocused = true }
             }
 
-            if receiver.controlsVisible {
+            if receiver.presentation != .cleanFeed {
                 controls
                     .transition(.opacity)
             }
-
-            if receiver.sourcesVisible {
-                VStack {
-                    Spacer()
-                    ReceiverSourceSwitcher(receiver: receiver, discovery: discovery, preferences: sourcePreferences)
-                }
-                .padding(.horizontal, 70)
-                .padding(.bottom, 45)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if receiver.overlay == .hidden && !receiver.isPlaying && receiver.hasSelection {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 18) {
-                        ProgressView()
-                        Text("\(receiver.sourceName) · \(receiver.status)").lineLimit(2)
-                    }
-                    .padding(24)
-                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
-                    .accessibilityIdentifier("connection-status")
-                }
-                .padding(60)
-                .allowsHitTesting(false)
-            }
-
-            if receiver.diagnosticsVisible && receiver.overlay == .hidden && receiver.isPlaying {
-                VStack {
-                    Spacer()
-                    Text(receiver.statistics)
-                        .font(.caption.monospacedDigit())
-                        .padding(16)
-                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
-                }
-                .padding(60)
-                .allowsHitTesting(false)
-            }
         }
-        .animation(.easeInOut(duration: 0.2), value: receiver.overlay)
+        .animation(.easeInOut(duration: 0.2), value: receiver.presentation == .cleanFeed)
         .onExitCommand(perform: exitCommandAction)
-        .onPlayPauseCommand {
-            guard !showingManualEntry, !showingInformation else { return }
-            if receiver.overlay == .hidden { receiver.revealSources() }
-            else { receiver.dismissOverlay() }
-        }
-        .onMoveCommand { _ in
-            guard !showingManualEntry, !showingInformation else { return }
-            if receiver.overlay == .hidden { receiver.revealSources() }
-        }
-        .sheet(isPresented: $showingManualEntry) { manualEntry }
-        .fullScreenCover(isPresented: $showingInformation, onDismiss: { receiver.revealControls() }) { AppInformationView() }
+        .sheet(isPresented: manualEntryBinding) { manualEntry }
+        .fullScreenCover(isPresented: informationBinding) { AppInformationView() }
     }
 
     private var controls: some View {
@@ -94,27 +70,31 @@ struct ReceiverRootView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("OMT Receiver", systemImage: "tv")
                         .font(.title2.weight(.semibold))
-                    Text(receiver.sourceName.isEmpty ? receiver.status : receiver.sourceName)
-                        .font(.headline)
-                    if !receiver.sourceName.isEmpty {
-                        Text(receiver.status).font(.subheadline).foregroundStyle(.secondary)
+                    if let source = receiver.program.source {
+                        Text(source.name).font(.headline)
+                        Text(receiver.program.statusText).font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        Text(receiver.program.statusText).font(.headline)
                     }
                 }
                 Spacer()
-                if receiver.hasSelection {
-                    Button("Sources", systemImage: "rectangle.stack") { receiver.revealSources() }
-                        .accessibilityIdentifier("show-sources")
-                }
-                if receiver.isPlaying {
+                if !receiver.program.isOffAir {
                     Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {
-                        receiver.hideControls()
+                        receiver.closePanel()
                     }
                     .accessibilityIdentifier("fullscreen")
                 }
             }
 
-            if let message = receiver.message {
-                Label(message, systemImage: "exclamationmark.triangle")
+            if let holdMessage = receiver.program.holdMessage {
+                Label(holdMessage, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let bindError = controlServer.bindError {
+                Label(bindError, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -123,7 +103,7 @@ struct ReceiverRootView: View {
             HStack(alignment: .top, spacing: 60) {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Sources").font(.headline)
-                    if discovery.sources.isEmpty {
+                    if listedSources.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             ProgressView().controlSize(.small)
                             Text(discovery.stateMessage ?? "Looking for OMT sources on your local network…")
@@ -136,30 +116,30 @@ struct ReceiverRootView: View {
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 14) {
-                                ForEach(discovery.sources) { source in
+                                ForEach(listedSources) { source in
+                                    let isActive = receiver.program.source?.id == source.id
                                     Button {
                                         manualError = nil
-                                        receiver.selectSource(source)
+                                        receiver.cut(to: source)
                                     } label: {
-                                        Label(source.name, systemImage: "network")
+                                        Label(source.name, systemImage: isActive ? "checkmark.circle.fill" : "network")
                                             .lineLimit(1)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .accessibilityHint("Connect and show this OMT source full screen")
+                                    .accessibilityHint("Cut the program bus to this OMT source full screen")
                                     .accessibilityIdentifier("source-\(source.id)")
                                 }
                             }
                             .padding(14)
                         }
-                        .frame(height: min(320, CGFloat(discovery.sources.count) * 110 + 28))
+                        .frame(height: min(320, CGFloat(listedSources.count) * 110 + 28))
                     }
                     Button("Enter Address…", systemImage: "keyboard") {
-                        showingManualEntry = true
+                        receiver.openManualEntry()
                     }
                     .accessibilityIdentifier("manual-address")
                     Button("About", systemImage: "info.circle") {
-                        receiver.revealControls()
-                        showingInformation = true
+                        receiver.openInformation()
                     }
                     .accessibilityIdentifier("about")
                 }
@@ -190,11 +170,23 @@ struct ReceiverRootView: View {
                         }
                     }
                     Toggle("Show statistics", isOn: $receiver.diagnosticsVisible)
-                    if receiver.hasSelection {
-                        HStack(spacing: 20) {
-                            Button("Reconnect") { receiver.reconnect() }
-                            Button("Disconnect") { receiver.disconnect() }
-                                .accessibilityIdentifier("disconnect")
+                    HStack(spacing: 20) {
+                        if !receiver.program.isBlack {
+                            Button("Black") {
+                                receiver.cutToBlack()
+                            }
+                            .accessibilityIdentifier("cut-black")
+                        }
+                        if receiver.program.source != nil {
+                            Button("Reconnect") {
+                                receiver.reconnect()
+                            }
+                        }
+                        if !receiver.program.isOffAir {
+                            Button("Disconnect") {
+                                receiver.disconnect()
+                            }
+                            .accessibilityIdentifier("disconnect")
                         }
                     }
                     Text("SDR · up to 1080p60 · Ethernet recommended")
@@ -203,16 +195,32 @@ struct ReceiverRootView: View {
                 .frame(width: 520, alignment: .leading)
             }
 
-            if !receiver.statistics.isEmpty {
+            if receiver.diagnosticsVisible && !receiver.statistics.isEmpty {
                 Text(receiver.statistics)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("receiver-statistics")
             }
-            Text(receiver.hasSelection
-                 ? "Press Back to leave the app. Open Sources for the strip, or Full Screen to watch."
-                 : "Choose a source to start watching. Press Back to leave the app.")
-                .font(.caption).foregroundStyle(.secondary)
+
+            HStack {
+                Text(receiver.program.isOffAir
+                     ? "Choose a source to go on air. Press Back to leave the app."
+                     : "Press Back to leave the app, or choose Full Screen for the clean feed.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if let port = controlServer.listeningPort {
+                    let host = controlServer.localAddress ?? "this Apple TV"
+                    Text("Companion control: \(host):\(String(port))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("companion-control-address")
+                } else if controlServer.isWaitingQuietly {
+                    Text("Companion control: waiting for local network…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("companion-control-waiting")
+                }
+            }
         }
         .padding(48)
         .frame(maxWidth: 1550)
@@ -238,7 +246,7 @@ struct ReceiverRootView: View {
             HStack(spacing: 24) {
                 Button("Connect") { connectManually() }
                     .accessibilityIdentifier("connect-manual")
-                Button("Cancel") { showingManualEntry = false }
+                Button("Cancel") { receiver.closeManualEntry() }
             }
         }
         .frame(maxWidth: 950)
@@ -249,127 +257,17 @@ struct ReceiverRootView: View {
         do {
             let source = try OMTSource.manual(address: address)
             manualError = nil
-            receiver.selectSource(source)
-            showingManualEntry = false
+            receiver.cut(to: source)
         } catch {
             manualError = error.localizedDescription
         }
     }
 
-    /// Walks up the overlay hierarchy. `nil` at `.controls` lets the system exit to Home.
+    /// `nil` whenever the panel or a modal is visible lets tvOS dismiss
+    /// modals or exit to the Home Screen natively.
     private var exitCommandAction: (() -> Void)? {
-        guard receiver.hasSelection, !showingManualEntry, !showingInformation else { return nil }
-        switch receiver.overlay {
-        case .hidden:
-            return { receiver.revealSources() }
-        case .sources:
-            return { receiver.revealControls() }
-        case .controls:
-            return nil
-        }
-    }
-}
-
-private struct ReceiverSourceSwitcher: View {
-    @ObservedObject var receiver: ReceiverSession
-    @ObservedObject var discovery: OMTDiscovery
-    @ObservedObject var preferences: ReceiverSourcePreferences
-    @FocusState private var focusedSourceID: String?
-    @Namespace private var sourceFocus
-
-    private var sources: [OMTSource] {
-        preferences.orderedSources(discovery.sources, selected: receiver.selectedSource)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Sources").font(.headline)
-                    Text("\(receiver.sourceName) · \(receiver.status)")
-                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer()
-                if let source = receiver.selectedSource {
-                    Button {
-                        preferences.toggleFavourite(source)
-                    } label: {
-                        Label(preferences.favourites.contains(source.id) ? "Unfavourite" : "Favourite",
-                              systemImage: preferences.favourites.contains(source.id) ? "star.fill" : "star")
-                    }
-                    .accessibilityIdentifier("favourite-current-source")
-                    .accessibilityHint("Changes the order of sources without interrupting playback")
-                }
-                Button("Settings", systemImage: "gearshape") { receiver.revealControls() }
-                    .accessibilityIdentifier("switcher-settings")
-                Button("Close", systemImage: "xmark") { receiver.dismissOverlay() }
-                    .accessibilityIdentifier("switcher-close")
-            }
-            .focusSection()
-            if let message = receiver.message {
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.orange).lineLimit(2)
-                    .accessibilityIdentifier("switcher-error")
-            }
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 28) {
-                        ForEach(sources) { source in
-                            sourceButton(source)
-                                .id(source.id)
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 22)
-                }
-                .focusScope(sourceFocus)
-                .task {
-                    let target = receiver.selectedSource?.id ?? sources.first?.id
-                    if let target { proxy.scrollTo(target, anchor: .center) }
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    focusedSourceID = target
-                }
-                .onChange(of: sources.map(\.id)) { _, ids in
-                    // Discovery can remove the focused, unselected advertisement.
-                    // Restore a reachable item without changing playback.
-                    if let focusedSourceID, !ids.contains(focusedSourceID) {
-                        self.focusedSourceID = receiver.selectedSource?.id ?? ids.first
-                    }
-                }
-            }
-            Text("Select to switch · Close returns to video · Back opens Settings · Favourite the current source to keep it near the front")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(30)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("source-switcher")
-    }
-
-    private func sourceButton(_ source: OMTSource) -> some View {
-        let selected = receiver.selectedSource?.id == source.id
-        return Button { receiver.selectSource(source) } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "network")
-                    Spacer()
-                    if preferences.favourites.contains(source.id) { Image(systemName: "star.fill") }
-                }
-                Text(source.name).font(.headline).lineLimit(2)
-                    .truncationMode(.middle)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(selected ? receiver.status : "Select to watch")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .frame(width: 320, height: 160, alignment: .leading)
-        }
-        .focused($focusedSourceID, equals: source.id)
-        .prefersDefaultFocus(selected, in: sourceFocus)
-        .accessibilityLabel(source.name)
-        .accessibilityValue(selected ? "Current source · \(receiver.status)" : "Available source")
-        .accessibilityHint(selected ? "Return to this source" : "Switch picture and audio to this source")
-        .accessibilityIdentifier("quick-source-\(source.id)")
+        guard receiver.presentation == .cleanFeed else { return nil }
+        return { receiver.openPanel() }
     }
 }
 

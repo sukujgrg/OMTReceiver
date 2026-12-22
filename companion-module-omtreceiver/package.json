@@ -1,0 +1,17 @@
+{
+  "name": "companion-module-omtreceiver",
+  "version": "1.0.0",
+  "description": "Bitfocus Companion module for OMT Receiver on Apple TV (clean-feed program bus)",
+  "type": "module",
+  "main": "src/main.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@companion-module/base": "^2.2.1"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@companion-module/tools": "^3.2.2"
+  }
+}

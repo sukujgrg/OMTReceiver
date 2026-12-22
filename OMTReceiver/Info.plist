@@ -23,7 +23,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find and receive video and audio from OMT sources on your local network.</string>
+	<string>Find and receive video and audio from OMT sources and accept local network control from Bitfocus Companion.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_omt._tcp</string>

@@ -15,10 +15,13 @@ protocol ReceiverAudioSessionManaging: Sendable {
 @MainActor
 final class ReceiverApplicationResources {
     private let audioSession: any ReceiverAudioSessionManaging
-    private var receivingOwners: Set<UUID> = []
+    private let idleTimerHandler: @MainActor (Bool) -> Void
+    private var idleTimerOwners: Set<UUID> = []
 
-    init(audioSession: any ReceiverAudioSessionManaging = ReceiverAudioSessionWorker()) {
+    init(audioSession: any ReceiverAudioSessionManaging = ReceiverAudioSessionWorker(),
+         idleTimerHandler: @escaping @MainActor (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 }) {
         self.audioSession = audioSession
+        self.idleTimerHandler = idleTimerHandler
     }
 
     func acquire(_ id: UUID) async throws {
@@ -32,13 +35,12 @@ final class ReceiverApplicationResources {
         }
     }
 
-    func setReceiving(_ receiving: Bool, for id: UUID) {
-        if receiving { receivingOwners.insert(id) } else { receivingOwners.remove(id) }
-        UIApplication.shared.isIdleTimerDisabled = !receivingOwners.isEmpty
+    func setIdleTimerDisabled(_ disabled: Bool, for ownerID: UUID) {
+        if disabled { idleTimerOwners.insert(ownerID) } else { idleTimerOwners.remove(ownerID) }
+        idleTimerHandler(!idleTimerOwners.isEmpty)
     }
 
     func release(_ id: UUID) async {
-        setReceiving(false, for: id)
         await audioSession.release(id)
     }
 }

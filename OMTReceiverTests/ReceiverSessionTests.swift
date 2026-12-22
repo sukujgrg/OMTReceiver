@@ -8,31 +8,124 @@ import XCTest
 final class ReceiverSessionTests: XCTestCase {
     private var subscriptions: Set<AnyCancellable> = []
 
-    func testBrowsingAndReselectingCurrentSourceKeepTheSamePlaybackAndConnections() async throws {
+    func testCuttingToSourceAlreadyOnAirLeavesPlaybackAndConnectionsUntouched() async throws {
         let lanes = expectation(description: "Initial video and audio lanes accepted")
         let server = try await makeServer(accepted: { count in if count == 2 { lanes.fulfill() } })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.selectSource(source)
-        await fulfillment(of: [connected, lanes], timeout: 5)
+        session.cut(to: source)
+        XCTAssertEqual(session.program, .connecting(source))
+        await fulfillment(of: [lanes], timeout: 5)
+        // Simulate first video frame admission reaching the display renderer.
+        session.playback.onVideoPresented?(VideoPlaybackInfo(width: 1920, height: 1080, fps: 30,
+                                                             decodeMilliseconds: 1.0, framesDecoded: 1, framesDropped: 0))
+        XCTAssertEqual(session.program, .onAir(source))
         let playback = session.playback
         let connections = server.acceptedConnectionCount
-        for _ in 0..<50 {
-            session.revealSources()
-            XCTAssertTrue(session.sourcesVisible)
-            session.revealControls()
-            session.revealSources()
-            session.selectSource(source)
-            XCTAssertEqual(session.overlay, .hidden)
+        for _ in 0..<20 {
+            session.cut(to: source)
             await Task.yield()
         }
         XCTAssertTrue(session.playback === playback)
         XCTAssertEqual(server.acceptedConnectionCount, connections)
-        XCTAssertEqual(session.selectedSource, source)
-        XCTAssertEqual(session.phase, .waitingForVideo)
+        XCTAssertEqual(session.program, .onAir(source))
+        XCTAssertEqual(session.presentation, .cleanFeed)
+    }
+
+    func testExplicitPresentationTransitionsAndInvariants() async throws {
+        let lanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { lanes.fulfill() } })
+        defer { server.stop() }
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+
+        // Invariant: .offAir can never enter .cleanFeed.
+        XCTAssertEqual(session.program, .offAir)
+        XCTAssertEqual(session.presentation, .panel)
+        session.closePanel()
+        XCTAssertEqual(session.presentation, .panel)
+
+        // Modal transitions from .panel.
+        session.openManualEntry()
+        XCTAssertEqual(session.presentation, .manualEntry)
+        session.closeManualEntry()
+        XCTAssertEqual(session.presentation, .panel)
+        session.openInformation()
+        XCTAssertEqual(session.presentation, .information)
+
+        // External cut (e.g. Companion) while a modal/panel is open enters .cleanFeed atomically.
+        session.cut(to: source)
+        XCTAssertEqual(session.program, .connecting(source))
+        XCTAssertEqual(session.presentation, .cleanFeed)
+        await fulfillment(of: [lanes], timeout: 5)
+        session.playback.onVideoPresented?(VideoPlaybackInfo(width: 1920, height: 1080, fps: 30,
+                                                             decodeMilliseconds: 1.0, framesDecoded: 1, framesDropped: 0))
+        XCTAssertEqual(session.program, .onAir(source))
+
+        // Opening the panel then re-cutting the same on-air source dismisses to .cleanFeed without reconnecting.
+        let playback = session.playback
+        let connections = server.acceptedConnectionCount
+        session.openPanel()
+        XCTAssertEqual(session.presentation, .panel)
+        session.cut(to: source)
+        XCTAssertEqual(session.presentation, .cleanFeed)
+        XCTAssertTrue(session.playback === playback)
+        XCTAssertEqual(server.acceptedConnectionCount, connections)
+
+        // Changing fieldOrder while in .panel keeps the panel open.
+        session.openPanel()
+        session.fieldOrder = .bottomFirst
+        XCTAssertEqual(session.presentation, .panel)
+
+        // cutToBlack from .panel (and again while already .black with panel open) enters .cleanFeed.
+        session.cutToBlack()
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(session.presentation, .cleanFeed)
+        session.openPanel()
+        XCTAssertEqual(session.presentation, .panel)
+        session.cutToBlack()
+        XCTAssertEqual(session.presentation, .cleanFeed)
+
+        // disconnect always returns to .offAir + .panel.
+        session.disconnect()
+        XCTAssertEqual(session.program, .offAir)
+        XCTAssertEqual(session.presentation, .panel)
+    }
+
+    func testCutClearsProgramTallyOnSourceABeforeSettingTallyOnSourceB() async throws {
+        let log = OrderedMetadataLog()
+        let tallyAOn = expectation(description: "Source A received Program==true")
+        let tallyAOff = expectation(description: "Source A received Program==false")
+        let tallyBOn = expectation(description: "Source B received Program==true")
+        let serverA = try await makeServer(onMetadata: { xml in
+            log.record(source: "A", xml: xml)
+            if xml == OMTCommands.tally(program: true) { tallyAOn.fulfill() }
+            if xml == OMTCommands.tally(program: false) { tallyAOff.fulfill() }
+        })
+        let serverB = try await makeServer(onMetadata: { xml in
+            log.record(source: "B", xml: xml)
+            if xml == OMTCommands.tally(program: true) { tallyBOn.fulfill() }
+        })
+        defer { serverA.stop(); serverB.stop() }
+
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let sourceA = try OMTSource.manual(address: "127.0.0.1:\(serverA.port)")
+        let sourceB = try OMTSource.manual(address: "127.0.0.1:\(serverB.port)")
+
+        session.cut(to: sourceA)
+        await fulfillment(of: [tallyAOn], timeout: 5)
+
+        session.cut(to: sourceB)
+        await fulfillment(of: [tallyAOff, tallyBOn], timeout: 5)
+
+        let events = log.entries
+        let offIndex = try XCTUnwrap(events.firstIndex(where: { $0.source == "A" && $0.xml == OMTCommands.tally(program: false) }))
+        let onIndex = try XCTUnwrap(events.firstIndex(where: { $0.source == "B" && $0.xml == OMTCommands.tally(program: true) }))
+        XCTAssertLessThan(offIndex, onIndex, "Source A program tally must clear before Source B program tally lights.")
     }
 
     func testRapidSourceSwitchCannotBeOverwrittenByLatePreviousActivation() async throws {
@@ -43,25 +136,26 @@ final class ReceiverSessionTests: XCTestCase {
             if count == 1 { first.fulfill() }
             if count == 2 { second.fulfill() }
         }, firstReleased: { released.fulfill() })
-        let oldServer = try await makeServer(), newServer = try await makeServer()
+        let oldServer = try await makeServer()
+        let newLanes = expectation(description: "Replacement server accepted lanes")
+        let newServer = try await makeServer(accepted: { count in if count == 2 { newLanes.fulfill() } })
         defer { oldServer.stop(); newServer.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(audioSession: audio))
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let oldSource = try OMTSource.manual(address: "127.0.0.1:\(oldServer.port)")
         let newSource = try OMTSource.manual(address: "127.0.0.1:\(newServer.port)")
-        session.selectSource(oldSource)
+        session.cut(to: oldSource)
         await fulfillment(of: [first], timeout: 3)
-        session.selectSource(newSource)
+        session.cut(to: newSource)
         await fulfillment(of: [second], timeout: 3)
         let leases = await audio.requestedIDs
         let old = try XCTUnwrap(leases.first), replacement = try XCTUnwrap(leases.last)
-        let connected = next(.waitingForVideo, session: session)
         await audio.complete(replacement)
-        await fulfillment(of: [connected], timeout: 5)
+        await fulfillment(of: [newLanes], timeout: 5)
         let playback = session.playback
         await audio.complete(old)
         await fulfillment(of: [released], timeout: 3)
-        XCTAssertEqual(session.selectedSource, newSource)
+        XCTAssertEqual(session.program, .connecting(newSource))
         XCTAssertTrue(session.playback === playback)
         XCTAssertEqual(oldServer.acceptedConnectionCount, 0)
         XCTAssertGreaterThan(newServer.acceptedConnectionCount, 0)
@@ -69,234 +163,432 @@ final class ReceiverSessionTests: XCTestCase {
         XCTAssertEqual(active, [replacement])
     }
 
-    func testSwitchingSourceDuringRetryCancelsOldSourceAndDisconnectStaysDisconnected() async throws {
-        let oldServer = try await makeServer(), newServer = try await makeServer()
+    func testSourceLossHoldsBlackKeepsIdleTimerDisabledAndRetriesSameSource() async throws {
+        var idleTimerValues: [Bool] = []
+        let resources = ReceiverApplicationResources(idleTimerHandler: { idleTimerValues.append($0) })
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { initialLanes.fulfill() } })
+        defer { server.stop() }
+
+        let session = ReceiverSession(applicationResources: resources)
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
+        session.playback.onVideoPresented?(VideoPlaybackInfo(width: 1920, height: 1080, fps: 30,
+                                                             decodeMilliseconds: 1.0, framesDecoded: 1, framesDropped: 0))
+        XCTAssertEqual(session.program, .onAir(source))
+        XCTAssertEqual(idleTimerValues.last, true)
+
+        let holding = nextProgram(matching: { if case .holding = $0 { return true }; return false }, session: session)
+        let retryAccepted = expectation(description: "Retry connected to same source")
+        server.onNextAccept = { retryAccepted.fulfill() }
+        server.dropAllClients()
+        await fulfillment(of: [holding], timeout: 5)
+
+        XCTAssertEqual(session.program.source, source)
+        XCTAssertNotNil(session.program.holdMessage)
+        XCTAssertEqual(idleTimerValues.last, true, "Idle timer must stay disabled while holding on blank black.")
+        await fulfillment(of: [retryAccepted], timeout: 5)
+        XCTAssertEqual(idleTimerValues.last, true)
+
+        session.disconnect()
+        XCTAssertEqual(session.program, .offAir)
+        XCTAssertEqual(idleTimerValues.last, false, "Idle timer must be re-enabled when off air.")
+    }
+
+    func testCutToBlackClearsTallyKeepsIdleTimerDisabledAndTransitionsCleanly() async throws {
+        var idleTimerValues: [Bool] = []
+        let tallyOn = expectation(description: "Program tally set on")
+        let tallyOff = expectation(description: "Program tally cleared on cut to black")
+        let resumedLanes = expectation(description: "Re-cutting from black opens new lanes")
+        let tallyOnGate = OneShotGate()
+        let tallyOffGate = OneShotGate()
+        let server = try await makeServer(accepted: { count in
+            if count == 4 { resumedLanes.fulfill() }
+        }, onMetadata: { xml in
+            if xml == OMTCommands.tally(program: true), tallyOnGate.enter() { tallyOn.fulfill() }
+            if xml == OMTCommands.tally(program: false), tallyOffGate.enter() { tallyOff.fulfill() }
+        })
+        defer { server.stop() }
+
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { idleTimerValues.append($0) }))
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [tallyOn], timeout: 5)
+        session.playback.onVideoPresented?(VideoPlaybackInfo(width: 1920, height: 1080, fps: 30,
+                                                             decodeMilliseconds: 1.0, framesDecoded: 1, framesDropped: 0))
+        XCTAssertEqual(session.program, .onAir(source))
+        XCTAssertEqual(idleTimerValues.last, true)
+
+        session.cutToBlack()
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(idleTimerValues.last, true, "Idle timer must remain disabled while parked on clean black.")
+        await fulfillment(of: [tallyOff], timeout: 5)
+
+        // Background/foreground while sourceless .black is a clean no-op.
+        session.suspend()
+        session.resume()
+        XCTAssertEqual(session.program, .black)
+
+        // Cutting back to a source transitions cleanly from .black.
+        session.cut(to: source)
+        XCTAssertEqual(session.program, .connecting(source))
+        await fulfillment(of: [resumedLanes], timeout: 5)
+
+        session.cutToBlack()
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(idleTimerValues.last, true)
+
+        // Disconnect from .black transitions to .offAir and re-enables sleep.
+        session.disconnect()
+        XCTAssertEqual(session.program, .offAir)
+        XCTAssertEqual(idleTimerValues.last, false)
+    }
+
+    func testCutToBlackWhileHoldingCancelsRetry() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { initialLanes.fulfill() } })
+        defer { server.stop() }
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
+
+        let holding = nextProgram(matching: { if case .holding = $0 { return true }; return false }, session: session)
+        server.dropAllClients()
+        await fulfillment(of: [holding], timeout: 5)
+
+        let acceptsBeforeBlack = server.acceptedConnectionCount
+        session.cutToBlack()
+        XCTAssertEqual(session.program, .black)
+        // Wait past the 1 s backoff deadline: the cancelled retry must not reconnect.
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(server.acceptedConnectionCount, acceptsBeforeBlack)
+    }
+
+    func testCutToBlackWhileActivationIsPendingCannotReviveTransport() async throws {
+        let requested = expectation(description: "Pending activation")
+        let released = expectation(description: "Cancelled lease cleaned up after native completion")
+        let audio = ControlledReceiverAudioSession(requested: { _ in requested.fulfill() }, firstReleased: { released.fulfill() })
+        let server = try await makeServer()
+        defer { server.stop() }
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        session.cut(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
+        await fulfillment(of: [requested], timeout: 3)
+        let requestedIDs = await audio.requestedIDs
+        let lease = try XCTUnwrap(requestedIDs.first)
+        session.cutToBlack()
+        await audio.complete(lease)
+        await fulfillment(of: [released], timeout: 3)
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(server.acceptedConnectionCount, 0)
+        let active = await audio.activeIDs
+        XCTAssertTrue(active.isEmpty)
+    }
+
+    func testCutToBlackFromSuspendedIgnoresLaterResumeAndInterruptionEnded() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { initialLanes.fulfill() } })
+        defer { server.stop() }
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        session.cut(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
+        await fulfillment(of: [initialLanes], timeout: 5)
+        let acceptsBeforeSuspend = server.acceptedConnectionCount
+        session.audioInterruptionBegan()
+        session.suspend()
+        session.cutToBlack()
+        XCTAssertEqual(session.program, .black)
+        session.audioInterruptionEnded(shouldResume: true)
+        session.audioServicesReset()
+        session.resume()
+        XCTAssertEqual(session.program, .black)
+        XCTAssertEqual(server.acceptedConnectionCount, acceptsBeforeSuspend)
+    }
+
+    func testCuttingSameSourceWhileHoldingRetiresRetrySocketAndConnectsImmediately() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let retryLanes = expectation(description: "Backoff retry accepted")
+        let immediateCutLanes = expectation(description: "Immediate cut accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { retryLanes.fulfill() }
+            if count == 6 { immediateCutLanes.fulfill() }
+        })
+        defer { server.stop() }
+
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
+
+        let holding = nextProgram(matching: { if case .holding = $0 { return true }; return false }, session: session)
+        server.dropAllClients()
+        await fulfillment(of: [holding], timeout: 5)
+        // Wait until backoff retry has already opened a socket while still in .holding.
+        await fulfillment(of: [retryLanes], timeout: 5)
+        XCTAssertNotNil(session.program.holdReason)
+
+        let previousPlayback = session.playback
+        session.cut(to: source)
+        XCTAssertEqual(session.program, .connecting(source))
+        await fulfillment(of: [immediateCutLanes], timeout: 5)
+        XCTAssertFalse(session.playback === previousPlayback)
+    }
+
+    func testSwitchingSourceDuringRetryCancelsOldSourceAndDisconnectStaysOffAir() async throws {
+        let oldLanes = expectation(description: "Old lanes accepted")
+        let newLanes = expectation(description: "New lanes accepted")
+        let oldServer = try await makeServer(accepted: { count in if count == 2 { oldLanes.fulfill() } })
+        let newServer = try await makeServer(accepted: { count in if count == 2 { newLanes.fulfill() } })
         defer { oldServer.stop(); newServer.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let oldSource = try OMTSource.manual(address: "127.0.0.1:\(oldServer.port)")
         let newSource = try OMTSource.manual(address: "127.0.0.1:\(newServer.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.selectSource(oldSource)
-        await fulfillment(of: [connected], timeout: 5)
-        let failed = next(.reconnecting, session: session)
+        session.cut(to: oldSource)
+        await fulfillment(of: [oldLanes], timeout: 5)
+        let failed = nextProgram(matching: { if case .holding = $0 { return true }; return false }, session: session)
         oldServer.stop()
         await fulfillment(of: [failed], timeout: 5)
-        XCTAssertTrue(session.sourcesVisible)
-        XCTAssertNotNil(session.message)
-        let replaced = next(.waitingForVideo, session: session)
-        session.selectSource(newSource)
-        XCTAssertNil(session.message, "A new source must not display the previous source's failure.")
-        await fulfillment(of: [replaced], timeout: 5)
+        XCTAssertNotNil(session.program.holdMessage)
+        session.cut(to: newSource)
+        XCTAssertNil(session.program.holdMessage, "A new source must not retain the previous source's failure.")
+        await fulfillment(of: [newLanes], timeout: 5)
         let playback = session.playback
-        // Cross the old retry deadline: a stale retry must not revive that source.
         try await Task.sleep(for: .milliseconds(1200))
-        XCTAssertEqual(session.selectedSource, newSource)
+        XCTAssertEqual(session.program, .connecting(newSource))
         XCTAssertTrue(session.playback === playback)
         session.disconnect()
-        session.revealSources()
-        session.dismissOverlay()
-        XCTAssertTrue(session.controlsVisible)
-        XCTAssertNil(session.selectedSource)
-        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(session.program, .offAir)
     }
 
-    func testFavouritesPersistWithoutInventingMissingSourcesAndRetainCurrentManualSource() throws {
-        let suite = "OMTReceiver.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let first = try OMTSource.manual(address: "127.0.0.1:6400")
-        let favourite = try OMTSource.manual(address: "127.0.0.1:6401")
-        let manual = try OMTSource.manual(address: "127.0.0.1:6402")
-        let preferences = ReceiverSourcePreferences(defaults: defaults)
-        preferences.toggleFavourite(favourite)
-        let restored = ReceiverSourcePreferences(defaults: defaults)
-        XCTAssertEqual(restored.orderedSources([first, favourite, first], selected: manual).map(\.id),
-                       [favourite.id, first.id, manual.id])
-        XCTAssertEqual(restored.orderedSources([], selected: manual), [manual])
-        XCTAssertTrue(restored.orderedSources([], selected: nil).isEmpty)
-        restored.toggleFavourite(favourite)
-        XCTAssertTrue(ReceiverSourcePreferences(defaults: defaults).favourites.isEmpty)
+    func testAudioAcquireFailureHoldsKeepsIdleTimerDisabledAndRetries() async throws {
+        var idleTimerValues: [Bool] = []
+        let firstAttempt = expectation(description: "First audio acquire failed")
+        let secondAttempt = expectation(description: "Retry audio acquire requested")
+        let audio = FailingOnceAudioSession(onFirstFailure: { firstAttempt.fulfill() },
+                                            onSecondAcquire: { secondAttempt.fulfill() })
+        let server = try await makeServer()
+        defer { server.stop() }
+        let resources = ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { idleTimerValues.append($0) })
+        let session = ReceiverSession(applicationResources: resources)
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+
+        let holding = nextProgram(matching: {
+            if case .holding(let current, .audioUnavailable) = $0 { return current.id == source.id }
+            return false
+        }, session: session)
+        session.cut(to: source)
+        await fulfillment(of: [firstAttempt, holding], timeout: 5)
+        XCTAssertEqual(idleTimerValues.last, true, "Idle timer must stay disabled while holding after audio-acquire failure.")
+        await fulfillment(of: [secondAttempt], timeout: 5)
     }
 
     func testFieldOrderChangeRebuildsSameSourceAndDoesNotRestartAfterDisconnect() async throws {
-        let server = try await makeServer()
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let rebuiltLanes = expectation(description: "Rebuilt lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { rebuiltLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         session.fieldOrder = .bottomFirst
-        XCTAssertFalse(session.hasSelection)
-        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(session.program, .offAir)
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: source)
-        await fulfillment(of: [connected], timeout: 5)
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         let old = session.playback
-        let changed = next(.waitingForVideo, session: session)
         session.fieldOrder = .topFirst
-        await fulfillment(of: [changed], timeout: 5)
-        XCTAssertEqual(session.sourceName, source.name)
+        await fulfillment(of: [rebuiltLanes], timeout: 5)
+        XCTAssertEqual(session.program.source, source)
         XCTAssertFalse(session.playback === old, "The old field pipeline must be retired before applying a new order.")
         let current = session.playback
         session.fieldOrder = .topFirst
         XCTAssertTrue(session.playback === current, "An unchanged order must not restart playback.")
         session.disconnect()
         session.fieldOrder = .bottomFirst
-        XCTAssertEqual(session.phase, .idle)
-        XCTAssertFalse(session.hasSelection)
+        XCTAssertEqual(session.program, .offAir)
     }
 
     func testAudioInterruptionClosesAndRebuildsTheSelectedSource() async throws {
-        let server = try await makeServer()
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let resumedLanes = expectation(description: "Resumed lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { resumedLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: source)
-        await fulfillment(of: [connected], timeout: 5)
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         let previousGraph = session.playback
-        let interrupted = next(.suspended, session: session)
+        let interrupted = nextProgram(matching: {
+            if case .suspended(_, let reason) = $0 { return reason.contains(.audioInterruption) }
+            return false
+        }, session: session)
         postInterruption(.began)
         await fulfillment(of: [interrupted], timeout: 3)
-        let resumed = next(.waitingForVideo, session: session)
         postInterruption(.ended, resume: true)
-        await fulfillment(of: [resumed], timeout: 5)
-        XCTAssertEqual(session.sourceName, source.name)
+        await fulfillment(of: [resumedLanes], timeout: 5)
+        XCTAssertEqual(session.program, .connecting(source))
         XCTAssertFalse(session.playback === previousGraph, "A stopped AVFoundation graph must be replaced on interruption recovery.")
     }
 
-    func testForegroundDoesNotRestartDuringAnAudioInterruption() async throws {
-        let server = try await makeServer()
+    func testAudioInterruptionEndedWithoutShouldResumeRequiresManualResume() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { initialLanes.fulfill() } })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
-        await fulfillment(of: [connected], timeout: 5)
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
+        session.audioInterruptionBegan()
+        session.audioInterruptionEnded(shouldResume: false)
+        XCTAssertEqual(session.program, .suspended(source, [.manualResumeRequired]))
+    }
+
+    func testForegroundDoesNotRestartDuringAnAudioInterruption() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let resumedLanes = expectation(description: "Resumed lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { resumedLanes.fulfill() }
+        })
+        defer { server.stop() }
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         session.audioInterruptionBegan()
         session.suspend()
+        XCTAssertEqual(session.program, .suspended(source, [.audioInterruption, .background]))
         session.resume()
-        XCTAssertEqual(session.phase, .suspended)
-        let resumed = next(.waitingForVideo, session: session)
+        XCTAssertEqual(session.program, .suspended(source, [.audioInterruption]))
         session.audioInterruptionEnded(shouldResume: true)
-        await fulfillment(of: [resumed], timeout: 5)
+        await fulfillment(of: [resumedLanes], timeout: 5)
+        XCTAssertEqual(session.program, .connecting(source))
     }
 
     func testUserReconnectClearsAStuckAudioInterruptionLatch() async throws {
-        let server = try await makeServer()
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let resumedLanes = expectation(description: "Resumed lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { resumedLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: source)
-        await fulfillment(of: [connected], timeout: 5)
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         session.audioInterruptionBegan()
-        XCTAssertEqual(session.phase, .suspended)
-        XCTAssertNotNil(session.message)
-        // No interruption-ended arrives. Reconnect must still revive playback.
-        let resumed = next(.waitingForVideo, session: session)
+        XCTAssertEqual(session.program, .suspended(source, [.audioInterruption]))
         session.reconnect()
-        XCTAssertNil(session.message)
-        await fulfillment(of: [resumed], timeout: 5)
-        XCTAssertEqual(session.sourceName, source.name)
+        await fulfillment(of: [resumedLanes], timeout: 5)
+        XCTAssertEqual(session.program, .connecting(source))
     }
 
-    func testSelectingASourceClearsAStuckAudioInterruptionLatch() async throws {
-        let server = try await makeServer()
+    func testCuttingClearsAStuckAudioInterruptionLatch() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let resumedLanes = expectation(description: "Resumed lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { resumedLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
-        let first = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: first)
-        await fulfillment(of: [connected], timeout: 5)
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         session.audioInterruptionBegan()
-        XCTAssertEqual(session.phase, .suspended)
-        let second = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let resumed = next(.waitingForVideo, session: session)
-        session.selectSource(second)
-        await fulfillment(of: [resumed], timeout: 5)
-        XCTAssertEqual(session.sourceName, second.name)
+        XCTAssertEqual(session.program, .suspended(source, [.audioInterruption]))
+        session.cut(to: source)
+        await fulfillment(of: [resumedLanes], timeout: 5)
+        XCTAssertEqual(session.program, .connecting(source))
     }
 
-    func testBackgroundReconnectStillResumesWhenForegroundReturns() async throws {
-        let server = try await makeServer()
+    func testBackgroundReconnectAndCutAfterStuckInterruptionResumeWhenForegroundReturns() async throws {
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let resumedLanes = expectation(description: "Resumed lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { resumedLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
-        await fulfillment(of: [connected], timeout: 5)
-        session.suspend()
-        XCTAssertEqual(session.phase, .suspended)
-        session.reconnect()
-        XCTAssertEqual(session.phase, .suspended)
-        let resumed = next(.waitingForVideo, session: session)
-        session.resume()
-        await fulfillment(of: [resumed], timeout: 5)
-    }
-
-    func testBackgroundReconnectAfterStuckInterruptionResumesWhenForegroundReturns() async throws {
-        let server = try await makeServer()
-        defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
-        defer { session.disconnect() }
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
-        await fulfillment(of: [connected], timeout: 5)
+        let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         session.audioInterruptionBegan()
         session.suspend()
         session.reconnect()
-        XCTAssertEqual(session.phase, .suspended)
-        let resumed = next(.waitingForVideo, session: session)
+        XCTAssertEqual(session.program, .suspended(source, [.background]))
         session.resume()
-        await fulfillment(of: [resumed], timeout: 5)
+        await fulfillment(of: [resumedLanes], timeout: 5)
+        XCTAssertEqual(session.program, .connecting(source))
     }
 
     func testDisconnectDuringInterruptionPreventsResumeAndServiceResetRevival() async throws {
-        let server = try await makeServer()
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { initialLanes.fulfill() } })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
-        await fulfillment(of: [connected], timeout: 5)
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        session.cut(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
+        await fulfillment(of: [initialLanes], timeout: 5)
         session.audioInterruptionBegan()
         session.disconnect()
         session.audioInterruptionEnded(shouldResume: true)
         session.audioServicesReset()
         session.resume()
-        XCTAssertEqual(session.phase, .idle)
-        XCTAssertFalse(session.hasSelection)
+        XCTAssertEqual(session.program, .offAir)
     }
 
     func testMediaServicesResetReplacesRenderersWithoutChangingSource() async throws {
-        let server = try await makeServer()
+        let initialLanes = expectation(description: "Initial lanes accepted")
+        let recoveredLanes = expectation(description: "Recovered lanes accepted")
+        let server = try await makeServer(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+            if count == 4 { recoveredLanes.fulfill() }
+        })
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        let connected = next(.waitingForVideo, session: session)
-        session.connect(to: source)
-        await fulfillment(of: [connected], timeout: 5)
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
         let old = session.playback
-        let recovered = next(.waitingForVideo, session: session)
         NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
-        await fulfillment(of: [recovered], timeout: 5)
+        await fulfillment(of: [recoveredLanes], timeout: 5)
         XCTAssertFalse(session.playback === old)
-        XCTAssertEqual(session.sourceName, source.name)
+        XCTAssertEqual(session.program, .connecting(source))
     }
 
     func testNativeAudioLeaseOperationsRunOffMainAndCancelCleanly() async throws {
         let entered = expectation(description: "Audio activation entered its worker")
         let probe = AudioOperationProbe(entered: entered, blocksFirstActivation: true)
-        let resources = ReceiverApplicationResources(audioSession: ReceiverAudioSessionWorker(operation: { probe.perform($0) }))
+        let resources = ReceiverApplicationResources(audioSession: ReceiverAudioSessionWorker(operation: { probe.perform($0) }),
+                                                     idleTimerHandler: { _ in })
         let lease = UUID()
         let activation = Task { try await resources.acquire(lease) }
         await fulfillment(of: [entered], timeout: 3)
         XCTAssertFalse(probe.events.contains { $0.onMain })
-        // The native operation remains gated while MainActor still accepts work.
         let responsive = expectation(description: "Main actor remains responsive")
         Task { @MainActor in responsive.fulfill() }
         await fulfillment(of: [responsive], timeout: 1)
@@ -311,7 +603,8 @@ final class ReceiverSessionTests: XCTestCase {
 
     func testStoppingOneAudioLeasePreservesAnotherReceiver() async throws {
         let probe = AudioOperationProbe()
-        let resources = ReceiverApplicationResources(audioSession: ReceiverAudioSessionWorker(operation: { probe.perform($0) }))
+        let resources = ReceiverApplicationResources(audioSession: ReceiverAudioSessionWorker(operation: { probe.perform($0) }),
+                                                     idleTimerHandler: { _ in })
         let first = UUID(), second = UUID()
         try await resources.acquire(first)
         try await resources.acquire(second)
@@ -329,13 +622,14 @@ final class ReceiverSessionTests: XCTestCase {
             if count == 1 { first.fulfill() }
             if count == 2 { second.fulfill() }
         }, firstReleased: { oldReleased.fulfill() })
-        let resources = ReceiverApplicationResources(audioSession: audio)
-        let server = try await makeServer()
+        let resources = ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { _ in })
+        let connectedLanes = expectation(description: "Replacement lanes accepted")
+        let server = try await makeServer(accepted: { count in if count == 2 { connectedLanes.fulfill() } })
         defer { server.stop() }
         let session = ReceiverSession(applicationResources: resources)
         defer { session.disconnect() }
         let source = try OMTSource.manual(address: "127.0.0.1:\(server.port)")
-        session.connect(to: source)
+        session.cut(to: source)
         await fulfillment(of: [first], timeout: 3)
         session.reconnect()
         await fulfillment(of: [second], timeout: 3)
@@ -343,18 +637,14 @@ final class ReceiverSessionTests: XCTestCase {
         XCTAssertEqual(leases.count, 2)
         let old = try XCTUnwrap(leases.first), replacement = try XCTUnwrap(leases.last)
         XCTAssertNotEqual(old, replacement)
-        let connected = next(.waitingForVideo, session: session)
         await audio.complete(replacement)
-        await fulfillment(of: [connected], timeout: 5)
+        await fulfillment(of: [connectedLanes], timeout: 5)
         let graph = session.playback
         await audio.complete(old)
         await fulfillment(of: [oldReleased], timeout: 3)
         let active = await audio.activeIDs
         XCTAssertEqual(active, [replacement])
-        XCTAssertEqual(session.phase, .waitingForVideo)
-        XCTAssertEqual(session.sourceName, source.name)
-        // An unmatched or duplicate ended event must never create another
-        // unowned transport or replace the currently healthy graph.
+        XCTAssertEqual(session.program, .connecting(source))
         session.audioInterruptionEnded(shouldResume: true)
         session.audioInterruptionEnded(shouldResume: true)
         XCTAssertTrue(session.playback === graph)
@@ -368,16 +658,15 @@ final class ReceiverSessionTests: XCTestCase {
         let audio = ControlledReceiverAudioSession(requested: { _ in requested.fulfill() }, firstReleased: { released.fulfill() })
         let server = try await makeServer()
         defer { server.stop() }
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(audioSession: audio))
-        session.connect(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { _ in }))
+        session.cut(to: try OMTSource.manual(address: "127.0.0.1:\(server.port)"))
         await fulfillment(of: [requested], timeout: 3)
         let requestedIDs = await audio.requestedIDs
         let lease = try XCTUnwrap(requestedIDs.first)
         session.disconnect()
         await audio.complete(lease)
         await fulfillment(of: [released], timeout: 3)
-        XCTAssertEqual(session.phase, .idle)
-        XCTAssertFalse(session.hasSelection)
+        XCTAssertEqual(session.program, .offAir)
         XCTAssertEqual(server.acceptedConnectionCount, 0)
         let active = await audio.activeIDs
         XCTAssertTrue(active.isEmpty)
@@ -387,10 +676,10 @@ final class ReceiverSessionTests: XCTestCase {
         let requested = expectation(description: "Pending activation before deinit")
         let released = expectation(description: "Deinitialized session's late lease cleaned up")
         let audio = ControlledReceiverAudioSession(requested: { _ in requested.fulfill() }, firstReleased: { released.fulfill() })
-        let resources = ReceiverApplicationResources(audioSession: audio)
+        let resources = ReceiverApplicationResources(audioSession: audio, idleTimerHandler: { _ in })
         var session: ReceiverSession? = ReceiverSession(applicationResources: resources)
         let isSessionReleased = { [weak session] in session == nil }
-        session?.connect(to: try OMTSource.manual(address: "127.0.0.1:6400"))
+        session?.cut(to: try OMTSource.manual(address: "127.0.0.1:6400"))
         await fulfillment(of: [requested], timeout: 3)
         let requestedIDs = await audio.requestedIDs
         let lease = try XCTUnwrap(requestedIDs.first)
@@ -402,9 +691,9 @@ final class ReceiverSessionTests: XCTestCase {
         XCTAssertTrue(active.isEmpty)
     }
 
-    private func next(_ phase: ReceiverSession.Phase, session: ReceiverSession) -> XCTestExpectation {
-        let expectation = expectation(description: "Session reaches \(phase)")
-        session.$phase.dropFirst().filter { $0 == phase }.first().sink { _ in expectation.fulfill() }
+    private func nextProgram(matching predicate: @escaping (ReceiverProgram) -> Bool, session: ReceiverSession) -> XCTestExpectation {
+        let expectation = expectation(description: "Session program matched predicate")
+        session.$program.dropFirst().filter(predicate).first().sink { _ in expectation.fulfill() }
             .store(in: &subscriptions)
         return expectation
     }
@@ -416,8 +705,9 @@ final class ReceiverSessionTests: XCTestCase {
         ])
     }
 
-    private func makeServer(accepted: @escaping @Sendable (Int) -> Void = { _ in }) async throws -> IdleOMTServer {
-        let server = try IdleOMTServer(accepted: accepted)
+    private func makeServer(accepted: @escaping @Sendable (Int) -> Void = { _ in },
+                            onMetadata: @escaping @Sendable (String) -> Void = { _ in }) async throws -> IdleOMTServer {
+        let server = try IdleOMTServer(accepted: accepted, onMetadata: onMetadata)
         let ready = expectation(description: "Isolated TCP fixture ready")
         server.start { ready.fulfill() }
         await fulfillment(of: [ready], timeout: 5)
@@ -425,20 +715,54 @@ final class ReceiverSessionTests: XCTestCase {
     }
 }
 
-/// Holds accepted TCP lanes without sending media. It establishes a real
-/// transport connection without a production source, external tools or sleeps.
-private final class IdleOMTServer: @unchecked Sendable {
+private final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+
+    func enter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !entered else { return false }
+        entered = true
+        return true
+    }
+}
+
+private final class OrderedMetadataLog: @unchecked Sendable {
+    struct Entry { let source: String; let xml: String }
+    private let lock = NSLock()
+    private var recorded: [Entry] = []
+    var entries: [Entry] { lock.lock(); defer { lock.unlock() }; return recorded }
+    func record(source: String, xml: String) {
+        lock.lock()
+        recorded.append(Entry(source: source, xml: xml))
+        lock.unlock()
+    }
+}
+
+/// Holds accepted TCP lanes and parses incoming OMT metadata frames (e.g. tally).
+internal final class IdleOMTServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "OMTReceiver.tests.listener")
     private var clients: [NWConnection] = []
-    private let countLock = NSLock()
+    private let lock = NSLock()
     private let accepted: @Sendable (Int) -> Void
+    private let onMetadata: @Sendable (String) -> Void
     private var acceptedCount = 0
+    private var nextAcceptHandler: (@Sendable () -> Void)?
+    private var stopped = false
     var port: UInt16 { listener.port!.rawValue }
-    var acceptedConnectionCount: Int { countLock.lock(); defer { countLock.unlock() }; return acceptedCount }
+    var acceptedConnectionCount: Int { lock.lock(); defer { lock.unlock() }; return acceptedCount }
+    private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    var onNextAccept: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return nextAcceptHandler }
+        set { lock.lock(); nextAcceptHandler = newValue; lock.unlock() }
+    }
 
-    init(accepted: @escaping @Sendable (Int) -> Void = { _ in }) throws {
+    init(accepted: @escaping @Sendable (Int) -> Void = { _ in },
+         onMetadata: @escaping @Sendable (String) -> Void = { _ in }) throws {
         self.accepted = accepted
+        self.onMetadata = onMetadata
         listener = try NWListener(using: .tcp, on: .any)
     }
 
@@ -446,22 +770,67 @@ private final class IdleOMTServer: @unchecked Sendable {
         listener.stateUpdateHandler = { state in if case .ready = state { ready() } }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
-            self.countLock.lock(); self.acceptedCount += 1; let count = self.acceptedCount; self.countLock.unlock()
-            self.accepted(count)
+            self.lock.lock()
+            guard !self.stopped else {
+                self.lock.unlock()
+                connection.cancel()
+                return
+            }
+            self.acceptedCount += 1
+            let count = self.acceptedCount
+            let next = self.nextAcceptHandler
+            self.nextAcceptHandler = nil
             self.clients.append(connection)
+            self.lock.unlock()
+            self.accepted(count)
+            next?()
             connection.start(queue: self.queue)
+            self.readLoop(connection, parser: OMTProtocolParser())
         }
         listener.start(queue: queue)
     }
 
+    private func readLoop(_ connection: NWConnection, parser: OMTProtocolParser) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+            guard let self, !self.isStopped else { connection.cancel(); return }
+            var currentParser = parser
+            if let data, !data.isEmpty {
+                try? currentParser.append(data) { packet in
+                    if case .metadata(let xml) = packet, !self.isStopped {
+                        self.onMetadata(xml)
+                    }
+                }
+            }
+            if error == nil && !isComplete && !self.isStopped {
+                self.readLoop(connection, parser: currentParser)
+            } else {
+                connection.cancel()
+            }
+        }
+    }
+
+    func dropAllClients() {
+        lock.lock()
+        let active = clients
+        clients.removeAll()
+        lock.unlock()
+        active.forEach { $0.cancel() }
+    }
+
     func stop() {
+        lock.lock()
+        stopped = true
+        nextAcceptHandler = nil
+        let active = clients
+        clients.removeAll()
+        lock.unlock()
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
         listener.cancel()
-        queue.async { [self] in clients.forEach { $0.cancel() }; clients.removeAll() }
+        active.forEach { $0.cancel() }
     }
 }
 
-/// A native operation can finish after its caller is cancelled. Complete these
-/// acquisitions in a controlled order to exercise that boundary without sleeps.
 private actor ControlledReceiverAudioSession: ReceiverAudioSessionManaging {
     private var pending: [UUID: CheckedContinuation<Void, Error>] = [:]
     private(set) var requestedIDs: [UUID] = []
@@ -488,6 +857,32 @@ private actor ControlledReceiverAudioSession: ReceiverAudioSessionManaging {
     }
 }
 
+private actor FailingOnceAudioSession: ReceiverAudioSessionManaging {
+    private enum TestError: LocalizedError {
+        case unavailable
+        var errorDescription: String? { "Simulated audio unavailability" }
+    }
+    private var calls = 0
+    private let onFirstFailure: @Sendable () -> Void
+    private let onSecondAcquire: @Sendable () -> Void
+
+    init(onFirstFailure: @escaping @Sendable () -> Void, onSecondAcquire: @escaping @Sendable () -> Void) {
+        self.onFirstFailure = onFirstFailure
+        self.onSecondAcquire = onSecondAcquire
+    }
+
+    func acquire(_ id: UUID) async throws {
+        calls += 1
+        if calls == 1 {
+            onFirstFailure()
+            throw TestError.unavailable
+        }
+        onSecondAcquire()
+    }
+
+    func release(_ id: UUID) async {}
+}
+
 private final class AudioOperationProbe: @unchecked Sendable {
     struct Event { let active: Bool; let onMain: Bool }
     private let lock = NSLock()
@@ -508,8 +903,6 @@ private final class AudioOperationProbe: @unchecked Sendable {
         lock.unlock()
         if first && active {
             entered?.fulfill()
-            // A regression must fail its assertion instead of deadlocking the
-            // main actor inside this controlled test fixture.
             if blocksFirstActivation && !onMain { gate.wait() }
         }
     }
