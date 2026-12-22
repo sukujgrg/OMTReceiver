@@ -45,3 +45,21 @@ jobs:
             build/Tests-*.xcresult
             build/CI/archive.log
           retention-days: 7
+  companion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion-module-omtreceiver/package-lock.json
+      - name: Install Companion dependencies
+        working-directory: companion-module-omtreceiver
+        run: npm ci
+      - name: Run Companion unit tests
+        working-directory: companion-module-omtreceiver
+        run: node --test test/main.test.mjs

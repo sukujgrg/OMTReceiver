@@ -1,0 +1,83 @@
+name: Release Companion Module
+
+on:
+  push:
+    tags:
+      - 'companion-v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-companion-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion-module-omtreceiver/package-lock.json
+
+      - name: Verify tag matches package.json, package-lock.json, and manifest.json
+        working-directory: companion-module-omtreceiver
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME || "";
+            const expected = tag.replace(/^companion-v/, "");
+            const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+            if (!semver.test(expected)) {
+              console.error(`Invalid semver tag: ${tag} (parsed ${expected})`);
+              process.exit(1);
+            }
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const lockVersion = lock.version;
+            const lockRootVersion = lock.packages?.[""]?.version;
+            const manifest = JSON.parse(fs.readFileSync("companion/manifest.json", "utf8")).version;
+            if (pkg !== expected || lockVersion !== expected || lockRootVersion !== expected || manifest !== expected) {
+              console.error(`Version mismatch: tag=${tag} (expected ${expected}), package.json=${pkg}, package-lock.json=${lockVersion}/${lockRootVersion}, manifest.json=${manifest}`);
+              process.exit(1);
+            }
+            console.log(`Verified version ${expected} across tag, package.json, package-lock.json, and companion/manifest.json.`);
+          '
+
+      - name: Install dependencies
+        working-directory: companion-module-omtreceiver
+        run: npm ci
+
+      - name: Run Companion unit tests
+        working-directory: companion-module-omtreceiver
+        run: node --test test/main.test.mjs
+
+      - name: Build Companion module package
+        working-directory: companion-module-omtreceiver
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          make package
+          version="${TAG_NAME#companion-v}"
+          tgz="omtreceiver-${version}.tgz"
+          test -f "$tgz"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          version="${TAG_NAME#companion-v}"
+          tgz="companion-module-omtreceiver/omtreceiver-${version}.tgz"
+          gh release create "$TAG_NAME" "$tgz" \
+            --title "Companion Module v${version}" \
+            --generate-notes

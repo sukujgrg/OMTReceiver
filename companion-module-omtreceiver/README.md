@@ -16,6 +16,16 @@ make package
 
 This installs dependencies (if needed) and runs `@companion-module/tools` (`companion-module-build`) to create `omtreceiver-<version>.tgz`. Run `make clean` to remove generated archives.
 
+## Release on GitHub
+
+1. Bump `"version"` in `package.json` and `companion/manifest.json` (e.g. `1.0.0`), and sync `package-lock.json` (`npm install --package-lock-only`).
+2. Commit the change, then tag and push:
+   ```bash
+   git tag companion-v1.0.0
+   git push origin companion-v1.0.0
+   ```
+3. The `Release Companion Module` workflow verifies that the tag is valid semver and matches `package.json`, `package-lock.json`, and `companion/manifest.json`, runs the unit tests, builds `omtreceiver-<version>.tgz`, and publishes a GitHub Release with it attached.
+
 ## Install in Companion
 
 - **Import package**: Open the Companion Web UI → **Modules → Import module package** and select the generated `.tgz`.
