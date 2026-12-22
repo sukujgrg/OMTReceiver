@@ -7,6 +7,7 @@ import OSLog
 enum ReceiverControlServerState: Equatable, Sendable {
     case stopped
     case starting
+    case waiting(String, needsAttention: Bool)
     case listening(address: String?, port: UInt16)
     case failed(String)
 
@@ -21,38 +22,117 @@ enum ReceiverControlServerState: Equatable, Sendable {
     }
 
     var bindError: String? {
-        if case .failed(let message) = self { return message }
-        return nil
+        switch self {
+        case .failed(let message):
+            return message
+        case .waiting(let message, needsAttention: true):
+            return message
+        default:
+            return nil
+        }
     }
+
+    var isWaitingQuietly: Bool {
+        if case .waiting(_, needsAttention: false) = self { return true }
+        return false
+    }
+}
+
+protocol ControlServerListener: AnyObject, Sendable {
+    var port: NWEndpoint.Port? { get }
+    var stateUpdateHandler: (@Sendable (NWListener.State) -> Void)? { get set }
+    var newConnectionHandler: (@Sendable (NWConnection) -> Void)? { get set }
+    func start(queue: DispatchQueue)
+    func cancel()
+}
+
+private final class NWControlServerListener: ControlServerListener, @unchecked Sendable {
+    private let listener: NWListener
+
+    init(parameters: NWParameters, port: NWEndpoint.Port) throws {
+        self.listener = try NWListener(using: parameters, on: port)
+    }
+
+    var port: NWEndpoint.Port? { listener.port }
+
+    var stateUpdateHandler: (@Sendable (NWListener.State) -> Void)? {
+        get { listener.stateUpdateHandler }
+        set { listener.stateUpdateHandler = newValue }
+    }
+
+    var newConnectionHandler: (@Sendable (NWConnection) -> Void)? {
+        get { listener.newConnectionHandler }
+        set { listener.newConnectionHandler = newValue }
+    }
+
+    func start(queue: DispatchQueue) {
+        listener.start(queue: queue)
+    }
+
+    func cancel() {
+        listener.cancel()
+    }
+}
+
+struct NetworkInterfaceAddress: Equatable, Sendable {
+    let name: String
+    let address: String
+    let flags: Int32
 }
 
 /// Unauthenticated local HTTP + Server-Sent Events (SSE) control server for
 /// Bitfocus Companion and studio automation on the local LAN.
 @MainActor
 final class ReceiverControlServer: ObservableObject {
+    typealias ListenerFactory = @Sendable (NWParameters, NWEndpoint.Port) throws -> any ControlServerListener
+
     nonisolated static let defaultPort: NWEndpoint.Port = NWEndpoint.Port(rawValue: 6490)!
     nonisolated static let defaultMaxConcurrentConnections = 16
     nonisolated static let defaultRequestTimeout: Duration = .seconds(10)
     nonisolated static let defaultDrainGraceTimeout: Duration = .milliseconds(250)
+    nonisolated static let defaultWaitingGraceTimeout: Duration = .seconds(5)
+    nonisolated static let defaultCancelFallbackTimeout: Duration = .seconds(1)
+    nonisolated static let defaultBindRetryDelays: [Duration] = [
+        .milliseconds(150),
+        .milliseconds(300),
+        .milliseconds(500)
+    ]
     private nonisolated static let maxRequestBytes = 8 * 1_024
 
     @Published private(set) var state: ReceiverControlServerState = .stopped
     var listeningPort: UInt16? { state.listeningPort }
     var localAddress: String? { state.localAddress }
     var bindError: String? { state.bindError }
+    var isWaitingQuietly: Bool { state.isWaitingQuietly }
     var closingConnectionCountForTesting: Int { closingConnections.count }
 
     private let receiver: ReceiverSession
     private let discovery: OMTDiscovery
+    private let applicationResources: ReceiverApplicationResources?
+    private let idleTimerLeaseID = UUID()
     private let requestedPort: NWEndpoint.Port
     private let maxConcurrentConnections: Int
     private let maxClosingConnections: Int
     private let requestTimeout: Duration
     private let drainGraceTimeout: Duration
+    private let waitingGraceTimeout: Duration
+    private let cancelFallbackTimeout: Duration
+    private let bindRetryDelays: [Duration]
+    private let listenerFactory: ListenerFactory
     private let queue = DispatchQueue(label: "com.suku.OMTReceiver.control-server", qos: .userInitiated)
     private let logger = Logger(subsystem: "com.suku.OMTReceiver", category: "ControlServer")
 
-    private var listener: NWListener?
+    private var listener: (any ControlServerListener)?
+    private var cancellingListener: (any ControlServerListener)?
+    private var startAfterCancel = false
+    private var pendingBindAttempt = 0
+    private var cancelFallbackTask: Task<Void, Never>?
+    private var bindRetryTask: Task<Void, Never>?
+    private var waitingEscalationTask: Task<Void, Never>?
+    private var waitingRecoveryAttempted = false
+    private var isSceneActive = true
+    private var pathMonitor: NWPathMonitor?
+
     private var activeConnections: [UUID: NWConnection] = [:]
     private var closingConnections: [UUID: (connection: NWConnection, task: Task<Void, Never>, finished: DrainFlag)] = [:]
     private var requestTimeouts: [UUID: Task<Void, Never>] = [:]
@@ -64,37 +144,100 @@ final class ReceiverControlServer: ObservableObject {
 
     init(receiver: ReceiverSession,
          discovery: OMTDiscovery,
+         applicationResources: ReceiverApplicationResources? = nil,
          port: NWEndpoint.Port = ReceiverControlServer.defaultPort,
          maxConcurrentConnections: Int = ReceiverControlServer.defaultMaxConcurrentConnections,
          requestTimeout: Duration = ReceiverControlServer.defaultRequestTimeout,
-         drainGraceTimeout: Duration = ReceiverControlServer.defaultDrainGraceTimeout) {
+         drainGraceTimeout: Duration = ReceiverControlServer.defaultDrainGraceTimeout,
+         waitingGraceTimeout: Duration = ReceiverControlServer.defaultWaitingGraceTimeout,
+         cancelFallbackTimeout: Duration = ReceiverControlServer.defaultCancelFallbackTimeout,
+         bindRetryDelays: [Duration] = ReceiverControlServer.defaultBindRetryDelays,
+         listenerFactory: @escaping ListenerFactory = { parameters, port in
+             try NWControlServerListener(parameters: parameters, port: port)
+         }) {
         self.receiver = receiver
         self.discovery = discovery
+        self.applicationResources = applicationResources
         self.requestedPort = port
         let clampedMax = max(1, maxConcurrentConnections)
         self.maxConcurrentConnections = clampedMax
         self.maxClosingConnections = max(clampedMax * 2, 8)
         self.requestTimeout = requestTimeout
         self.drainGraceTimeout = drainGraceTimeout
+        self.waitingGraceTimeout = waitingGraceTimeout
+        self.cancelFallbackTimeout = cancelFallbackTimeout
+        self.bindRetryDelays = bindRetryDelays
+        self.listenerFactory = listenerFactory
+    }
+
+    func setSceneActive(_ active: Bool) {
+        guard isSceneActive != active else { return }
+        isSceneActive = active
+        if !active {
+            waitingEscalationTask?.cancel()
+            waitingEscalationTask = nil
+        } else if case .waiting(_, needsAttention: false) = state {
+            armWaitingEscalationTimer()
+        }
     }
 
     func start() {
         switch state {
-        case .starting, .listening:
+        case .starting, .listening, .waiting(_, needsAttention: false):
             return
-        case .stopped, .failed:
+        case .stopped, .failed, .waiting(_, needsAttention: true):
             break
         }
-        teardownListenerAndClients()
+        waitingRecoveryAttempted = false
+        beginStartSequence(attempt: 0)
+    }
+
+    func stop() {
+        startAfterCancel = false
+        pendingBindAttempt = 0
+        waitingRecoveryAttempted = false
+        waitingEscalationTask?.cancel()
+        waitingEscalationTask = nil
+        cancelFallbackTask?.cancel()
+        cancelFallbackTask = nil
+        bindRetryTask?.cancel()
+        bindRetryTask = nil
+        teardownClientsAndMonitor()
+        retireActiveListener()
+        state = .stopped
+    }
+
+    private func beginStartSequence(attempt: Int) {
+        waitingEscalationTask?.cancel()
+        waitingEscalationTask = nil
+        bindRetryTask?.cancel()
+        bindRetryTask = nil
+        teardownClientsAndMonitor()
+        retireActiveListener()
         state = .starting
-        let newListener: NWListener
+        if cancellingListener != nil {
+            pendingBindAttempt = attempt
+            startAfterCancel = true
+            armCancelFallbackTimer()
+            return
+        }
+        bindListener(attempt: attempt)
+    }
+
+    private func bindListener(attempt: Int) {
+        guard state == .starting else { return }
+        let newListener: any ControlServerListener
         do {
             let options = NWProtocolTCP.Options()
             options.noDelay = true
             let parameters = NWParameters(tls: nil, tcp: options)
             parameters.allowLocalEndpointReuse = true
-            newListener = try NWListener(using: parameters, on: requestedPort)
+            newListener = try listenerFactory(parameters, requestedPort)
         } catch {
+            if Self.isAddressInUse(error), attempt < bindRetryDelays.count {
+                scheduleBindRetry(nextAttempt: attempt + 1)
+                return
+            }
             state = .failed("Control server could not bind: \(error.localizedDescription)")
             logger.error("Control server bind failed: \(error.localizedDescription, privacy: .public)")
             return
@@ -105,20 +248,46 @@ final class ReceiverControlServer: ObservableObject {
                 guard let self, let newListener, self.listener === newListener else { return }
                 switch listenerState {
                 case .ready:
+                    self.waitingEscalationTask?.cancel()
+                    self.waitingEscalationTask = nil
+                    self.waitingRecoveryAttempted = false
                     if let port = newListener.port?.rawValue {
                         self.state = .listening(address: Self.activeLANAddress(), port: port)
                     } else {
-                        self.teardownListenerAndClients()
+                        self.teardownClientsAndMonitor()
+                        self.retireActiveListener()
                         self.state = .failed("Control server bound without a valid port.")
                     }
                 case .failed(let error):
-                    self.teardownListenerAndClients()
-                    self.state = .failed("Control server failed: \(error.localizedDescription)")
-                    self.logger.error("Control server failed: \(error.localizedDescription, privacy: .public)")
+                    self.waitingEscalationTask?.cancel()
+                    self.waitingEscalationTask = nil
+                    self.teardownClientsAndMonitor()
+                    self.retireActiveListener()
+                    if Self.isAddressInUse(error), attempt < self.bindRetryDelays.count {
+                        self.state = .starting
+                        self.scheduleBindRetry(nextAttempt: attempt + 1)
+                    } else {
+                        self.startAfterCancel = false
+                        self.state = .failed("Control server failed: \(error.localizedDescription)")
+                        self.logger.error("Control server failed: \(error.localizedDescription, privacy: .public)")
+                    }
                 case .waiting(let error):
-                    self.state = .failed("Control server waiting: \(error.localizedDescription)")
+                    let message = "Control server waiting for local network: \(error.localizedDescription)"
+                    if self.waitingRecoveryAttempted {
+                        self.waitingEscalationTask?.cancel()
+                        self.waitingEscalationTask = nil
+                        self.state = .waiting(message, needsAttention: true)
+                    } else {
+                        self.state = .waiting(message, needsAttention: false)
+                        if self.isSceneActive {
+                            self.armWaitingEscalationTimer()
+                        }
+                    }
                 case .cancelled:
-                    self.teardownListenerAndClients()
+                    self.waitingEscalationTask?.cancel()
+                    self.waitingEscalationTask = nil
+                    self.listener = nil
+                    self.teardownClientsAndMonitor()
                     self.state = .stopped
                 default: break
                 }
@@ -136,18 +305,126 @@ final class ReceiverControlServer: ObservableObject {
         newListener.start(queue: queue)
         observeStateChanges()
         startKeepalive()
+        startPathMonitor()
     }
 
-    func stop() {
-        teardownListenerAndClients()
-        state = .stopped
+    private func scheduleBindRetry(nextAttempt: Int) {
+        bindRetryTask?.cancel()
+        let delay = bindRetryDelays[nextAttempt - 1]
+        bindRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.state == .starting else { return }
+            self.bindRetryTask = nil
+            if self.cancellingListener != nil {
+                self.pendingBindAttempt = nextAttempt
+                self.startAfterCancel = true
+                self.armCancelFallbackTimer()
+            } else {
+                self.bindListener(attempt: nextAttempt)
+            }
+        }
     }
 
-    private func teardownListenerAndClients() {
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
+    private func armWaitingEscalationTimer() {
+        waitingEscalationTask?.cancel()
+        let timeout = waitingGraceTimeout
+        waitingEscalationTask = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, self.isSceneActive else { return }
+            guard case .waiting(let message, needsAttention: false) = self.state else { return }
+            self.waitingEscalationTask = nil
+            if !self.waitingRecoveryAttempted {
+                self.waitingRecoveryAttempted = true
+                self.beginStartSequence(attempt: 0)
+            } else {
+                self.state = .waiting(message, needsAttention: true)
+            }
+        }
+    }
+
+    private func retireActiveListener() {
+        guard let active = listener else { return }
         listener = nil
+        active.newConnectionHandler = nil
+        if let previous = cancellingListener {
+            previous.newConnectionHandler = nil
+            previous.stateUpdateHandler = nil
+            previous.cancel()
+        }
+        cancellingListener = active
+        active.stateUpdateHandler = { [weak self, weak active] listenerState in
+            guard case .cancelled = listenerState else { return }
+            Task { @MainActor [weak self, weak active] in
+                guard let self, let active, self.cancellingListener === active else { return }
+                self.finishRetiringCancellingListener()
+            }
+        }
+        active.cancel()
+    }
+
+    private func finishRetiringCancellingListener() {
+        cancellingListener?.newConnectionHandler = nil
+        cancellingListener?.stateUpdateHandler = nil
+        cancellingListener = nil
+        cancelFallbackTask?.cancel()
+        cancelFallbackTask = nil
+        if startAfterCancel {
+            startAfterCancel = false
+            let attempt = pendingBindAttempt
+            pendingBindAttempt = 0
+            bindListener(attempt: attempt)
+        }
+    }
+
+    private func armCancelFallbackTimer() {
+        guard cancelFallbackTask == nil, cancellingListener != nil, startAfterCancel else { return }
+        let timeout = cancelFallbackTimeout
+        cancelFallbackTask = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, let stuck = self.cancellingListener else { return }
+            stuck.cancel()
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let stillStuck = self.cancellingListener, stillStuck === stuck else { return }
+            stillStuck.newConnectionHandler = nil
+            stillStuck.stateUpdateHandler = nil
+            stillStuck.cancel()
+            self.cancellingListener = nil
+            self.cancelFallbackTask = nil
+            if self.startAfterCancel {
+                self.startAfterCancel = false
+                let attempt = self.pendingBindAttempt
+                self.pendingBindAttempt = 0
+                self.bindListener(attempt: attempt)
+            }
+        }
+    }
+
+    private func startPathMonitor() {
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
+            Task { @MainActor [weak self, weak monitor] in
+                guard let self, let monitor, self.pathMonitor === monitor else { return }
+                guard case .listening(let currentAddress, let port) = self.state else { return }
+                let updatedAddress = Self.activeLANAddress()
+                if updatedAddress != currentAddress {
+                    self.state = .listening(address: updatedAddress, port: port)
+                }
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    private func syncIdleTimerLease() {
+        applicationResources?.setIdleTimerDisabled(!sseClients.isEmpty, for: idleTimerLeaseID)
+    }
+
+    private func teardownClientsAndMonitor() {
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         subscriptions.removeAll()
         keepaliveTask?.cancel()
         keepaliveTask = nil
@@ -166,14 +443,36 @@ final class ReceiverControlServer: ObservableObject {
         let connections = Array(activeConnections.values) + Array(sseClients.values)
         activeConnections.removeAll()
         sseClients.removeAll()
+        syncIdleTimerLease()
         for connection in connections {
             connection.stateUpdateHandler = nil
             connection.cancel()
         }
     }
 
+    private nonisolated static func isAddressInUse(_ error: Error) -> Bool {
+        if let nwError = error as? NWError, case .posix(let code) = nwError, code == .EADDRINUSE {
+            return true
+        }
+        if let posix = error as? POSIXError, posix.code == .EADDRINUSE {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EADDRINUSE)
+    }
+
     deinit {
+        listener?.newConnectionHandler = nil
+        listener?.stateUpdateHandler = nil
         listener?.cancel()
+        cancellingListener?.newConnectionHandler = nil
+        cancellingListener?.stateUpdateHandler = nil
+        cancellingListener?.cancel()
+        cancelFallbackTask?.cancel()
+        bindRetryTask?.cancel()
+        waitingEscalationTask?.cancel()
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
         keepaliveTask?.cancel()
         requestTimeouts.values.forEach { $0.cancel() }
         for entry in closingConnections.values {
@@ -183,6 +482,11 @@ final class ReceiverControlServer: ObservableObject {
         }
         activeConnections.values.forEach { $0.cancel() }
         sseClients.values.forEach { $0.cancel() }
+        let resources = applicationResources
+        let leaseID = idleTimerLeaseID
+        Task { @MainActor in
+            resources?.setIdleTimerDisabled(false, for: leaseID)
+        }
     }
 
     // MARK: - Connection Handling
@@ -224,6 +528,7 @@ final class ReceiverControlServer: ObservableObject {
             connection.cancel()
         }
         if let connection = sseClients.removeValue(forKey: id) {
+            syncIdleTimerLease()
             connection.stateUpdateHandler = nil
             connection.cancel()
         }
@@ -432,6 +737,7 @@ final class ReceiverControlServer: ObservableObject {
         requestTimeouts.removeValue(forKey: id)?.cancel()
         activeConnections.removeValue(forKey: id)
         sseClients[id] = connection
+        syncIdleTimerLease()
         let json = encodeStatusJSON()
         var initial = "HTTP/1.1 200 OK\r\n"
         initial += "Content-Type: text/event-stream\r\n"
@@ -671,13 +977,11 @@ final class ReceiverControlServer: ObservableObject {
         guard getifaddrs(&addresses) == 0, let first = addresses else { return nil }
         defer { freeifaddrs(addresses) }
 
-        var candidates: [(priority: Int, ip: String)] = []
+        var interfaces: [NetworkInterfaceAddress] = []
         var pointer: UnsafeMutablePointer<ifaddrs>? = first
         while let current = pointer {
             defer { pointer = current.pointee.ifa_next }
-            let flags = Int32(current.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0,
-                  let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
+            guard let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
                 continue
             }
             var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -685,13 +989,39 @@ final class ReceiverControlServer: ObservableObject {
                                      &hostBuffer, socklen_t(hostBuffer.count),
                                      nil, 0, NI_NUMERICHOST)
             guard result == 0 else { continue }
-            let ip = String(cString: hostBuffer)
-            let name = String(cString: current.pointee.ifa_name)
+            interfaces.append(NetworkInterfaceAddress(
+                name: String(cString: current.pointee.ifa_name),
+                address: String(cString: hostBuffer),
+                flags: Int32(current.pointee.ifa_flags)
+            ))
+        }
+        return selectLANAddress(from: interfaces)
+    }
+
+    static func selectLANAddress(from interfaces: [NetworkInterfaceAddress]) -> String? {
+        let excludedPrefixes = ["awdl", "llw", "anpi", "bridge", "lo", "utun", "ipsec"]
+        var candidates: [(priority: Int, ip: String)] = []
+        for iface in interfaces {
+            guard (iface.flags & IFF_UP) != 0,
+                  (iface.flags & IFF_RUNNING) != 0,
+                  (iface.flags & IFF_LOOPBACK) == 0,
+                  (iface.flags & IFF_POINTOPOINT) == 0 else {
+                continue
+            }
+            guard !iface.address.isEmpty,
+                  iface.address != "0.0.0.0",
+                  !iface.address.hasPrefix("169.254.") else {
+                continue
+            }
+            if excludedPrefixes.contains(where: { iface.name.hasPrefix($0) }) {
+                continue
+            }
             let priority: Int
-            if name == "en0" { priority = 0 }
-            else if name == "en1" { priority = 1 }
-            else { priority = 2 }
-            candidates.append((priority, ip))
+            if iface.name == "en0" { priority = 0 }
+            else if iface.name == "en1" { priority = 1 }
+            else if iface.name.hasPrefix("en") { priority = 2 }
+            else { priority = 3 }
+            candidates.append((priority, iface.address))
         }
         return candidates.sorted { $0.priority < $1.priority }.first?.ip
     }

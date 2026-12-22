@@ -11,7 +11,7 @@ While on air, the HDMI output is a clean feed with no overlays or status badges,
 OMT Receiver distinguishes three non-video states:
 - Holding (automatic on source loss): outputs clean blank black with no overlays, keeps the Apple TV awake, and retries the same source automatically until it returns.
 - Black (intentional clean-feed park): clears program tally, disconnects with no source, outputs clean blank black with no overlays, keeps the Apple TV awake, and does not auto-retry. Choose Black in the main panel or from Companion; press Back on the Siri Remote to open the main panel again.
-- Disconnect (Off Air): clears program tally, stops reception, shows the main panel on screen, and allows the Apple TV to sleep.
+- Disconnect (Off Air): clears program tally, stops reception, shows the main panel on screen, and allows the Apple TV to sleep when no Companion control client is connected.
 
 In the main panel, Reconnect retries the active source. Requested quality is a suggestion to the sender, which may use another quality for its connected receivers.
 

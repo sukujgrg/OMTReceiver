@@ -13,9 +13,10 @@ struct OMTReceiverApp: App {
     }
 
     init() {
-        let session = ReceiverSession(applicationResources: ReceiverApplicationResources())
+        let resources = ReceiverApplicationResources()
+        let session = ReceiverSession(applicationResources: resources)
         let browser = OMTDiscovery()
-        let server = ReceiverControlServer(receiver: session, discovery: browser)
+        let server = ReceiverControlServer(receiver: session, discovery: browser, applicationResources: resources)
         _receiver = StateObject(wrappedValue: session)
         _discovery = StateObject(wrappedValue: browser)
         _controlServer = StateObject(wrappedValue: server)
@@ -27,6 +28,7 @@ struct OMTReceiverApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     if !isUnitTest {
+                        controlServer.setSceneActive(scenePhase == .active)
                         discovery.start()
                         controlServer.start()
                     }
@@ -36,14 +38,18 @@ struct OMTReceiverApp: App {
                     guard !isUnitTest else { return }
                     switch phase {
                     case .active:
+                        controlServer.setSceneActive(true)
                         discovery.start()
                         controlServer.start()
                         receiver.resume()
+                    case .inactive:
+                        controlServer.setSceneActive(false)
                     case .background:
+                        controlServer.setSceneActive(false)
                         controlServer.stop()
                         discovery.stop()
                         receiver.suspend()
-                    default: break
+                    @unknown default: break
                     }
                 }
         }

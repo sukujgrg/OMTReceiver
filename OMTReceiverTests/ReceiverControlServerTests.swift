@@ -483,6 +483,330 @@ final class ReceiverControlServerTests: XCTestCase {
         return (statusCode, headers, Data(rawResponse[range.upperBound...]))
     }
 
+    func testIdleTimerLeaseCoordinatesBetweenSSEClientsAndSession() async throws {
+        var idleTimerDisabled = false
+        let resources = ReceiverApplicationResources(idleTimerHandler: { idleTimerDisabled = $0 })
+        let session = ReceiverSession(applicationResources: resources)
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let server = ReceiverControlServer(receiver: session, discovery: discovery,
+                                           applicationResources: resources, port: .any)
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        XCTAssertFalse(idleTimerDisabled, "Idle timer should stay enabled when offAir with no SSE client.")
+
+        let sseClient1 = try await SSETestClient.connect(port: port)
+        _ = try await sseClient1.nextStatusEvent(timeout: 5)
+        XCTAssertTrue(idleTimerDisabled, "Active SSE client must disable idle timer even while offAir.")
+
+        // Cut to black, then disconnect SSE: session lease keeps idle timer disabled.
+        session.cutToBlack()
+        sseClient1.close()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(idleTimerDisabled, "Active black bus must keep idle timer disabled after SSE disconnects.")
+
+        // Disconnect bus: no leases remain, idle timer re-enables.
+        session.disconnect()
+        XCTAssertFalse(idleTimerDisabled, "Idle timer must re-enable once both bus and SSE leases are released.")
+
+        // Reconnect SSE while offAir, then stop server: teardown releases lease.
+        let sseClient2 = try await SSETestClient.connect(port: port)
+        defer { sseClient2.close() }
+        _ = try await sseClient2.nextStatusEvent(timeout: 5)
+        XCTAssertTrue(idleTimerDisabled)
+
+        server.stop()
+        XCTAssertFalse(idleTimerDisabled, "Stopping the control server must release its idle-timer lease.")
+    }
+
+    func testFixedPortRapidStopAndStartRebindsWithoutAddressInUse() async throws {
+        let freePort = try await probeFreeTCPPort()
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let server = ReceiverControlServer(receiver: session, discovery: discovery,
+                                           port: NWEndpoint.Port(rawValue: freePort)!)
+        defer { server.stop() }
+
+        let boundPort1 = try await startAndAwaitPort(server)
+        XCTAssertEqual(boundPort1, freePort)
+        let (code1, _, _) = try await rawHTTP(port: freePort, method: "GET", path: "/api/v1/status")
+        XCTAssertEqual(code1, 200)
+
+        // Rapid stop() -> start() on the exact same fixed port.
+        let rebound = expectation(description: "Control server rebound to same fixed port")
+        server.$state.dropFirst().compactMap(\.listeningPort).first().sink { _ in rebound.fulfill() }.store(in: &subscriptions)
+        server.stop()
+        server.start()
+        await fulfillment(of: [rebound], timeout: 5)
+
+        XCTAssertEqual(server.listeningPort, freePort)
+        XCTAssertNil(server.bindError)
+        let (code2, _, _) = try await rawHTTP(port: freePort, method: "GET", path: "/api/v1/status")
+        XCTAssertEqual(code2, 200)
+    }
+
+    func testCancelBeforeRebindHandlesStopDuringCancelDuplicateStartAndLateCancelled() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let store = MockListenerStore()
+
+        let server = ReceiverControlServer(
+            receiver: session,
+            discovery: discovery,
+            port: NWEndpoint.Port(rawValue: 6490)!,
+            cancelFallbackTimeout: .seconds(5),
+            listenerFactory: { _, port in store.makeListener(port: port) }
+        )
+        defer { server.stop() }
+
+        server.start()
+        let first = try XCTUnwrap(store.listeners.first)
+        first.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+
+        // stop() -> start() while first listener has not yet emitted .cancelled.
+        server.stop()
+        XCTAssertEqual(first.cancelCallCount, 1)
+        server.start()
+        XCTAssertEqual(server.state, .starting)
+        XCTAssertEqual(store.listeners.count, 1, "Must wait for .cancelled before creating second listener.")
+
+        // Duplicate start() during cancel must not queue a second bind.
+        server.start()
+        XCTAssertEqual(store.listeners.count, 1)
+
+        // stop() while startAfterCancel is true must clear the flag.
+        server.stop()
+        XCTAssertEqual(server.state, .stopped)
+        first.emit(.cancelled)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(store.listeners.count, 1, "Cancelled after stop() must not bind a new listener.")
+        XCTAssertEqual(server.state, .stopped)
+
+        // Fresh start -> .failed retires via cancellingListener so next start() waits for .cancelled.
+        server.start()
+        XCTAssertEqual(store.listeners.count, 2)
+        let second = store.listeners[1]
+        second.emit(.failed(.posix(.ENETDOWN)))
+        try await awaitState(server) { $0.bindError != nil }
+        XCTAssertEqual(second.cancelCallCount, 1)
+
+        server.start()
+        XCTAssertEqual(server.state, .starting)
+        XCTAssertEqual(store.listeners.count, 2, "start() after .failed must wait for old listener .cancelled.")
+        second.emit(.cancelled)
+        try await awaitCondition { store.listeners.count == 3 }
+        let third = store.listeners[2]
+        third.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+
+        // Late .cancelled from an already-retired listener must not affect the active listener.
+        second.emit(.cancelled)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(server.listeningPort, 6490)
+    }
+
+    func testCancelFallbackReCancelsDetachesAndRetriesAddressInUse() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let store = MockListenerStore()
+        var factoryCalls = 0
+
+        let server = ReceiverControlServer(
+            receiver: session,
+            discovery: discovery,
+            port: NWEndpoint.Port(rawValue: 6490)!,
+            cancelFallbackTimeout: .milliseconds(40),
+            bindRetryDelays: [.milliseconds(30), .milliseconds(30)],
+            listenerFactory: { _, port in
+                factoryCalls += 1
+                if factoryCalls == 2 {
+                    throw POSIXError(.EADDRINUSE)
+                }
+                return store.makeListener(port: port)
+            }
+        )
+        defer { server.stop() }
+
+        server.start()
+        let stuck = try XCTUnwrap(store.listeners.first)
+        stuck.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+
+        // Stop and immediately start without ever delivering .cancelled on `stuck`.
+        server.stop()
+        server.start()
+
+        // Fallback re-cancels, detaches, hits EADDRINUSE on attempt 0 (factoryCalls == 2), then retries and binds on call 3.
+        try await awaitCondition { store.listeners.count == 2 }
+        XCTAssertGreaterThanOrEqual(stuck.cancelCallCount, 2, "Fallback must retry cancel before detaching.")
+        XCTAssertNil(stuck.newConnectionHandler, "Detached listener must not accept connections.")
+        XCTAssertNil(stuck.stateUpdateHandler, "Detached listener must not deliver late state updates.")
+
+        let recovered = store.listeners[1]
+        recovered.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+    }
+
+    func testWaitingLifecyclePausesWhileInactiveAutoRebindsOnceAndEscalates() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let store = MockListenerStore()
+
+        let server = ReceiverControlServer(
+            receiver: session,
+            discovery: discovery,
+            port: NWEndpoint.Port(rawValue: 6490)!,
+            waitingGraceTimeout: .milliseconds(80),
+            cancelFallbackTimeout: .milliseconds(40),
+            listenerFactory: { _, port in store.makeListener(port: port) }
+        )
+        defer { server.stop() }
+
+        // Start while active, enter .waiting, then immediately go inactive (Local Network dialog appears).
+        server.start()
+        let first = try XCTUnwrap(store.listeners.first)
+        first.emit(.waiting(.posix(.EACCES)))
+        try await awaitState(server) { $0.isWaitingQuietly }
+        XCTAssertNil(server.bindError)
+
+        // start() must be a no-op while unescalated .waiting.
+        server.start()
+        XCTAssertEqual(store.listeners.count, 1)
+
+        // Going inactive cancels the already-armed escalation timer.
+        server.setSceneActive(false)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertTrue(server.isWaitingQuietly, "Waiting must remain quiet indefinitely while scene is inactive.")
+        XCTAssertEqual(store.listeners.count, 1)
+
+        // Becoming active arms the grace timer -> triggers one automatic rebind attempt.
+        server.setSceneActive(true)
+        try await awaitCondition { first.cancelCallCount == 1 }
+        first.emit(.cancelled)
+        try await awaitCondition { store.listeners.count == 2 }
+
+        // If the rebound listener enters .waiting again, escalate immediately without looping.
+        let second = store.listeners[1]
+        second.emit(.waiting(.posix(.EACCES)))
+        try await awaitState(server) { $0.bindError != nil }
+        XCTAssertFalse(server.isWaitingQuietly)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(store.listeners.count, 2, "Must not loop rebinding after escalating.")
+
+        // Explicit start() from escalated .waiting rebinds cleanly.
+        server.start()
+        second.emit(.cancelled)
+        try await awaitCondition { store.listeners.count == 3 }
+        let third = store.listeners[2]
+        third.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+
+        // Path drop after .listening -> .waiting -> .ready restores .listening.
+        third.emit(.waiting(.posix(.ENETDOWN)))
+        try await awaitState(server) { $0.isWaitingQuietly }
+        third.emit(.ready)
+        try await awaitState(server) { $0.listeningPort == 6490 }
+
+        // .waiting -> .failed transitions cleanly to .failed.
+        third.emit(.waiting(.posix(.ENETDOWN)))
+        try await awaitState(server) { $0.isWaitingQuietly }
+        third.emit(.failed(.posix(.ENETDOWN)))
+        try await awaitState(server) {
+            if case .failed = $0 { return true }
+            return false
+        }
+    }
+
+    func testSelectLANAddressFiltersInvalidAndRanksInterfaces() {
+        let upRunning = Int32(IFF_UP | IFF_RUNNING)
+        let interfaces: [NetworkInterfaceAddress] = [
+            NetworkInterfaceAddress(name: "lo0", address: "127.0.0.1", flags: upRunning | Int32(IFF_LOOPBACK)),
+            NetworkInterfaceAddress(name: "utun0", address: "10.8.0.2", flags: upRunning | Int32(IFF_POINTOPOINT)),
+            NetworkInterfaceAddress(name: "awdl0", address: "192.168.50.1", flags: upRunning),
+            NetworkInterfaceAddress(name: "llw0", address: "192.168.50.2", flags: upRunning),
+            NetworkInterfaceAddress(name: "en0", address: "169.254.12.34", flags: upRunning),
+            NetworkInterfaceAddress(name: "en0", address: "0.0.0.0", flags: upRunning),
+            NetworkInterfaceAddress(name: "en1", address: "192.168.1.42", flags: upRunning),
+            NetworkInterfaceAddress(name: "en2", address: "192.168.1.99", flags: upRunning),
+        ]
+        XCTAssertEqual(ReceiverControlServer.selectLANAddress(from: interfaces), "192.168.1.42")
+
+        // When en0 has a real LAN IP, en0 wins over en1.
+        let withEn0 = interfaces + [NetworkInterfaceAddress(name: "en0", address: "10.0.1.25", flags: upRunning)]
+        XCTAssertEqual(ReceiverControlServer.selectLANAddress(from: withEn0), "10.0.1.25")
+
+        // When every candidate is filtered out, returns nil (UI falls back to "this Apple TV").
+        let invalidOnly: [NetworkInterfaceAddress] = [
+            NetworkInterfaceAddress(name: "lo0", address: "127.0.0.1", flags: upRunning | Int32(IFF_LOOPBACK)),
+            NetworkInterfaceAddress(name: "en0", address: "169.254.1.1", flags: upRunning),
+            NetworkInterfaceAddress(name: "en1", address: "0.0.0.0", flags: upRunning),
+            NetworkInterfaceAddress(name: "utun1", address: "10.9.0.1", flags: upRunning | Int32(IFF_POINTOPOINT)),
+            NetworkInterfaceAddress(name: "en0", address: "192.168.1.50", flags: Int32(IFF_UP)), // not running
+        ]
+        XCTAssertNil(ReceiverControlServer.selectLANAddress(from: invalidOnly))
+    }
+
+    private func probeFreeTCPPort() async throws -> UInt16 {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "OMTReceiver.tests.port-probe")
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let gate = DrainTestGate()
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let raw = listener.port?.rawValue, gate.enter() {
+                        continuation.resume(returning: raw)
+                    }
+                case .failed(let error):
+                    if gate.enter() { continuation.resume(throwing: error) }
+                default: break
+                }
+            }
+            listener.newConnectionHandler = { $0.cancel() }
+            listener.start(queue: queue)
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = DrainTestGate()
+            listener.stateUpdateHandler = { state in
+                if case .cancelled = state, gate.enter() {
+                    continuation.resume()
+                }
+            }
+            listener.cancel()
+        }
+        return port
+    }
+
+    private func awaitState(_ server: ReceiverControlServer,
+                            timeout: TimeInterval = 3,
+                            predicate: @escaping (ReceiverControlServerState) -> Bool) async throws {
+        if predicate(server.state) { return }
+        let matched = expectation(description: "Control server state matched predicate")
+        let cancellable = server.$state
+            .filter(predicate)
+            .first()
+            .sink { _ in matched.fulfill() }
+        cancellable.store(in: &subscriptions)
+        await fulfillment(of: [matched], timeout: timeout)
+    }
+
+    private func awaitCondition(timeout: TimeInterval = 3, condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     private func startAndAwaitPort(_ server: ReceiverControlServer) async throws -> UInt16 {
         let ready = expectation(description: "Control server bound to ephemeral port")
         server.$state.compactMap(\.listeningPort).first().sink { _ in ready.fulfill() }.store(in: &subscriptions)
@@ -555,6 +879,65 @@ final class ReceiverControlServerTests: XCTestCase {
             }
         }
         return (statusCode, headers, Data(rawResponse[range.upperBound...]))
+    }
+}
+
+private final class MockControlServerListener: ControlServerListener, @unchecked Sendable {
+    let port: NWEndpoint.Port?
+    private let lock = NSLock()
+    private var _stateUpdateHandler: (@Sendable (NWListener.State) -> Void)?
+    private var _newConnectionHandler: (@Sendable (NWConnection) -> Void)?
+    private var _cancelCallCount = 0
+
+    init(port: NWEndpoint.Port?) {
+        self.port = port
+    }
+
+    var stateUpdateHandler: (@Sendable (NWListener.State) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _stateUpdateHandler }
+        set { lock.lock(); _stateUpdateHandler = newValue; lock.unlock() }
+    }
+
+    var newConnectionHandler: (@Sendable (NWConnection) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _newConnectionHandler }
+        set { lock.lock(); _newConnectionHandler = newValue; lock.unlock() }
+    }
+
+    var cancelCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cancelCallCount
+    }
+
+    func start(queue: DispatchQueue) {}
+
+    func cancel() {
+        lock.lock()
+        _cancelCallCount += 1
+        lock.unlock()
+    }
+
+    func emit(_ state: NWListener.State) {
+        stateUpdateHandler?(state)
+    }
+}
+
+private final class MockListenerStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _listeners: [MockControlServerListener] = []
+
+    var listeners: [MockControlServerListener] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _listeners
+    }
+
+    func makeListener(port: NWEndpoint.Port) -> MockControlServerListener {
+        let listener = MockControlServerListener(port: port)
+        lock.lock()
+        _listeners.append(listener)
+        lock.unlock()
+        return listener
     }
 }
 

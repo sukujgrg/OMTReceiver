@@ -16,7 +16,7 @@ protocol ReceiverAudioSessionManaging: Sendable {
 final class ReceiverApplicationResources {
     private let audioSession: any ReceiverAudioSessionManaging
     private let idleTimerHandler: @MainActor (Bool) -> Void
-    private var activeBuses: Set<UUID> = []
+    private var idleTimerOwners: Set<UUID> = []
 
     init(audioSession: any ReceiverAudioSessionManaging = ReceiverAudioSessionWorker(),
          idleTimerHandler: @escaping @MainActor (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 }) {
@@ -35,9 +35,9 @@ final class ReceiverApplicationResources {
         }
     }
 
-    func setBusActive(_ active: Bool, for busID: UUID) {
-        if active { activeBuses.insert(busID) } else { activeBuses.remove(busID) }
-        idleTimerHandler(!activeBuses.isEmpty)
+    func setIdleTimerDisabled(_ disabled: Bool, for ownerID: UUID) {
+        if disabled { idleTimerOwners.insert(ownerID) } else { idleTimerOwners.remove(ownerID) }
+        idleTimerHandler(!idleTimerOwners.isEmpty)
     }
 
     func release(_ id: UUID) async {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { combineRgb } from '@companion-module/base'
 import OMTReceiverInstance from '../src/main.js'
 
 function makeFakeContext() {
@@ -33,7 +34,7 @@ function makeFakeContext() {
 		setVariableValues(values) {
 			Object.assign(captured.variableValues, values)
 		},
-		checkFeedbacks(...ids) {
+		checkFeedbacks(ids) {
 			captured.checkedFeedbacks.push(ids)
 		},
 		updateStatus(status, message) {
@@ -106,6 +107,164 @@ describe('OMTReceiverInstance', () => {
 		const cam2Holding = cam2Preset.feedbacks.find((fb) => fb.feedbackId === 'program_holding')
 		assert.deepEqual(cam1Holding.options, { source: 'Cam 1' })
 		assert.deepEqual(cam2Holding.options, { source: 'Cam 2' })
+	})
+
+	it('covers all six program bus states with non-overlapping feedbacks, backwards-compatible options, and unified colors', () => {
+		const { context, captured } = makeFakeContext()
+		const instance = new OMTReceiverInstance(context)
+		const sources = [
+			{ id: 'bonjour:cam1._omt._tcp.local.', name: 'Cam 1' },
+			{ id: 'bonjour:cam2._omt._tcp.local.', name: 'Cam 2' },
+		]
+		const setState = (state, source = null) => {
+			instance.applyStatus({
+				state,
+				source,
+				reason: null,
+				sources,
+				settings: { muted: false, quality: 'Default', fieldOrder: 'topFirst' },
+			})
+		}
+
+		setState('offAir', null)
+
+		// applyStatus checks all 7 feedbacks
+		assert.deepEqual(captured.checkedFeedbacks.at(-1), [
+			'program_source',
+			'program_connecting',
+			'program_holding',
+			'program_suspended',
+			'program_black',
+			'program_off_air',
+			'audio_muted',
+		])
+
+		// Optional-source dropdowns include (Any source) without affecting cut_source
+		const expectedOptionalChoices = [
+			{ id: '', label: '(Any source)' },
+			{ id: 'Cam 1', label: 'Cam 1' },
+			{ id: 'Cam 2', label: 'Cam 2' },
+		]
+		assert.deepEqual(captured.feedbacks.program_connecting.options[0].choices, expectedOptionalChoices)
+		assert.deepEqual(captured.feedbacks.program_suspended.options[0].choices, expectedOptionalChoices)
+		assert.deepEqual(captured.actions.cut_source.options[0].choices, [
+			{ id: 'Cam 1', label: 'Cam 1' },
+			{ id: 'Cam 2', label: 'Cam 2' },
+		])
+
+		const fbSource = captured.feedbacks.program_source.callback
+		const fbConnecting = captured.feedbacks.program_connecting.callback
+		const fbHolding = captured.feedbacks.program_holding.callback
+		const fbSuspended = captured.feedbacks.program_suspended.callback
+		const fbOffAir = captured.feedbacks.program_off_air.callback
+
+		// State matrix across all 6 states
+		const allStates = [
+			['offAir', null],
+			['black', null],
+			['connecting', sources[0]],
+			['onAir', sources[0]],
+			['holding', sources[0]],
+			['suspended', sources[0]],
+		]
+
+		for (const [state, source] of allStates) {
+			setState(state, source)
+
+			// program_off_air
+			assert.equal(fbOffAir({ options: {} }), state === 'offAir', `program_off_air on ${state}`)
+
+			// program_connecting
+			assert.equal(fbConnecting({ options: {} }), state === 'connecting', `program_connecting any on ${state}`)
+			assert.equal(
+				fbConnecting({ options: { source: 'Cam 1' } }),
+				state === 'connecting',
+				`program_connecting Cam 1 on ${state}`
+			)
+			assert.equal(
+				fbConnecting({ options: { source: 'Cam 2' } }),
+				false,
+				`program_connecting Cam 2 must stay off on ${state}`
+			)
+
+			// program_suspended
+			assert.equal(fbSuspended({ options: {} }), state === 'suspended', `program_suspended any on ${state}`)
+			assert.equal(
+				fbSuspended({ options: { source: 'Cam 1' } }),
+				state === 'suspended',
+				`program_suspended Cam 1 on ${state}`
+			)
+			assert.equal(
+				fbSuspended({ options: { source: 'Cam 2' } }),
+				false,
+				`program_suspended Cam 2 must stay off on ${state}`
+			)
+
+			// program_source: legacy saved preset { source, includeHolding: true } with no includeConnecting key
+			assert.equal(
+				fbSource({ options: { source: 'Cam 1', includeHolding: true } }),
+				['connecting', 'onAir', 'holding'].includes(state),
+				`legacy program_source on ${state}`
+			)
+
+			// program_source: missing includeHolding key preserves existing truthy behavior (excludes holding)
+			assert.equal(
+				fbSource({ options: { source: 'Cam 1' } }),
+				['connecting', 'onAir'].includes(state),
+				`program_source missing includeHolding on ${state}`
+			)
+
+			// program_source: single unchecked box cases
+			assert.equal(
+				fbSource({ options: { source: 'Cam 1', includeConnecting: false, includeHolding: true } }),
+				['onAir', 'holding'].includes(state),
+				`program_source includeConnecting=false on ${state}`
+			)
+			assert.equal(
+				fbSource({ options: { source: 'Cam 1', includeConnecting: true, includeHolding: false } }),
+				['connecting', 'onAir'].includes(state),
+				`program_source includeHolding=false on ${state}`
+			)
+
+			// program_source: new preset options (onAir-only)
+			assert.equal(
+				fbSource({ options: { source: 'Cam 1', includeConnecting: false, includeHolding: false } }),
+				state === 'onAir',
+				`preset program_source onAir-only on ${state}`
+			)
+
+			// Non-active source stays off in all states
+			assert.equal(
+				fbHolding({ options: { source: 'Cam 2' } }),
+				false,
+				`program_holding Cam 2 must stay off on ${state}`
+			)
+		}
+
+		// Preset structure and explicit style colors
+		const cam1Preset = captured.presets['cut_bonjour_cam1__omt__tcp_local_']
+		assert.equal(cam1Preset.style.bgcolor, combineRgb(30, 30, 30))
+		assert.deepEqual(
+			cam1Preset.feedbacks.map((fb) => ({ id: fb.feedbackId, options: fb.options, bgcolor: fb.style.bgcolor })),
+			[
+				{ id: 'program_connecting', options: { source: 'Cam 1' }, bgcolor: combineRgb(29, 78, 216) },
+				{
+					id: 'program_source',
+					options: { source: 'Cam 1', includeConnecting: false, includeHolding: false },
+					bgcolor: combineRgb(220, 38, 38),
+				},
+				{ id: 'program_holding', options: { source: 'Cam 1' }, bgcolor: combineRgb(217, 119, 6) },
+				{ id: 'program_suspended', options: { source: 'Cam 1' }, bgcolor: combineRgb(109, 40, 217) },
+			]
+		)
+
+		assert.equal(captured.presets.cut_black.style.bgcolor, combineRgb(30, 30, 30))
+		assert.equal(captured.presets.cut_black.feedbacks[0].feedbackId, 'program_black')
+		assert.equal(captured.presets.cut_black.feedbacks[0].style.bgcolor, combineRgb(220, 38, 38))
+
+		assert.equal(captured.presets.disconnect_bus.style.bgcolor, combineRgb(30, 30, 30))
+		assert.equal(captured.presets.disconnect_bus.feedbacks[0].feedbackId, 'program_off_air')
+		assert.equal(captured.presets.disconnect_bus.feedbacks[0].style.bgcolor, combineRgb(71, 85, 105))
 	})
 
 	it('exposes audio mute action, feedback, variable, and presets', async () => {

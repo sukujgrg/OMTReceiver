@@ -24,7 +24,8 @@ Tested on Apple TV running tvOS 26.6.1 (23L781).
    output enters Holding (clean black, Apple TV stays awake, auto-retries the
    same source); choosing Black parks the clean feed on blank black with no
    source and keeps the Apple TV awake; choosing Disconnect returns to the main
-   panel (off air) and allows the Apple TV to sleep.
+   panel (off air) and allows the Apple TV to sleep when no Companion control
+   client is connected.
 6. While in the foreground, the app also listens on local TCP port 6490 for
    optional studio control from Bitfocus Companion on the same LAN; the active
    address and port are shown in the main panel footer.

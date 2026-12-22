@@ -151,7 +151,7 @@ final class ReceiverSession: ObservableObject {
     @Published private(set) var program: ReceiverProgram = .offAir {
         didSet {
             benchmark?.setPhase(program.benchmarkPhase)
-            applicationResources.setBusActive(program.keepsIdleTimerDisabled, for: busID)
+            applicationResources.setIdleTimerDisabled(program.keepsIdleTimerDisabled, for: busID)
         }
     }
     /// Explicit UI surface state. Invariant: `.cleanFeed` is only valid when `!program.isOffAir`.
@@ -590,7 +590,7 @@ final class ReceiverSession: ObservableObject {
         let lease = pendingLease
         let previousRelease = releaseTask
         Task { @MainActor in
-            resources.setBusActive(false, for: bus)
+            resources.setIdleTimerDisabled(false, for: bus)
             if let lease {
                 if let previousRelease { await previousRelease.value }
                 await resources.release(lease)

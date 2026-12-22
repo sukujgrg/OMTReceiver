@@ -220,7 +220,15 @@ export default class OMTReceiverInstance extends InstanceBase {
 			this.updateDefinitions()
 		}
 		this.updateVariables()
-		this.checkFeedbacks('program_source', 'program_holding', 'program_black', 'audio_muted')
+		this.checkFeedbacks(
+			'program_source',
+			'program_connecting',
+			'program_holding',
+			'program_suspended',
+			'program_black',
+			'program_off_air',
+			'audio_muted'
+		)
 	}
 
 	sourceChoices() {
@@ -234,7 +242,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 		return choices
 	}
 
-	holdingSourceChoices() {
+	optionalSourceChoices() {
 		return [
 			{ id: '', label: '(Any source)' },
 			...this.status.sources.map((src) => ({
@@ -343,9 +351,10 @@ export default class OMTReceiverInstance extends InstanceBase {
 			program_source: {
 				type: 'boolean',
 				name: 'Program Source Active',
-				description: 'Highlights when the chosen OMT source is active on the program bus.',
+				description:
+					'Highlights when the chosen OMT source is active on the program bus (default includes connecting and holding; generated presets use onAir-only).',
 				defaultStyle: {
-					bgcolor: combineRgb(255, 0, 0),
+					bgcolor: combineRgb(220, 38, 38),
 					color: combineRgb(255, 255, 255),
 				},
 				options: [
@@ -359,6 +368,12 @@ export default class OMTReceiverInstance extends InstanceBase {
 					},
 					{
 						type: 'checkbox',
+						id: 'includeConnecting',
+						label: 'Include connecting state',
+						default: true,
+					},
+					{
+						type: 'checkbox',
 						id: 'includeHolding',
 						label: 'Include holding state (source loss)',
 						default: true,
@@ -366,11 +381,36 @@ export default class OMTReceiverInstance extends InstanceBase {
 				],
 				callback: (feedback) => {
 					const state = this.status.state
-					const activeStates = feedback.options.includeHolding
-						? ['connecting', 'onAir', 'holding']
-						: ['connecting', 'onAir']
+					const activeStates = ['onAir']
+					if (feedback.options.includeConnecting !== false) activeStates.push('connecting')
+					if (feedback.options.includeHolding) activeStates.push('holding')
 					if (!activeStates.includes(state)) return false
 					return this.matchesProgramSource(feedback.options.source)
+				},
+			},
+			program_connecting: {
+				type: 'boolean',
+				name: 'Program Source Connecting',
+				description: 'Highlights when the program bus is connecting to a source (optionally scoped to a specific source).',
+				defaultStyle: {
+					bgcolor: combineRgb(29, 78, 216),
+					color: combineRgb(255, 255, 255),
+				},
+				options: [
+					{
+						type: 'dropdown',
+						id: 'source',
+						label: 'Source (leave empty for any connecting source)',
+						default: '',
+						choices: this.optionalSourceChoices(),
+						allowCustom: true,
+					},
+				],
+				callback: (feedback) => {
+					if (this.status.state !== 'connecting') return false
+					const target = String(feedback.options?.source ?? '').trim()
+					if (!target) return true
+					return this.matchesProgramSource(target)
 				},
 			},
 			program_holding: {
@@ -387,7 +427,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 						id: 'source',
 						label: 'Source (leave empty for any holding source)',
 						default: '',
-						choices: this.holdingSourceChoices(),
+						choices: this.optionalSourceChoices(),
 						allowCustom: true,
 					},
 				],
@@ -398,16 +438,53 @@ export default class OMTReceiverInstance extends InstanceBase {
 					return this.matchesProgramSource(target)
 				},
 			},
+			program_suspended: {
+				type: 'boolean',
+				name: 'Program Source Suspended',
+				description:
+					'Highlights when the program bus is suspended (backgrounded, audio-interrupted, or waiting for manual resume), optionally scoped to a specific source.',
+				defaultStyle: {
+					bgcolor: combineRgb(109, 40, 217),
+					color: combineRgb(255, 255, 255),
+				},
+				options: [
+					{
+						type: 'dropdown',
+						id: 'source',
+						label: 'Source (leave empty for any suspended source)',
+						default: '',
+						choices: this.optionalSourceChoices(),
+						allowCustom: true,
+					},
+				],
+				callback: (feedback) => {
+					if (this.status.state !== 'suspended') return false
+					const target = String(feedback.options?.source ?? '').trim()
+					if (!target) return true
+					return this.matchesProgramSource(target)
+				},
+			},
 			program_black: {
 				type: 'boolean',
 				name: 'Program Bus Black',
 				description: 'Highlights when the program bus is intentionally parked on clean black.',
 				defaultStyle: {
-					bgcolor: combineRgb(255, 0, 0),
+					bgcolor: combineRgb(220, 38, 38),
 					color: combineRgb(255, 255, 255),
 				},
 				options: [],
 				callback: () => this.status.state === 'black',
+			},
+			program_off_air: {
+				type: 'boolean',
+				name: 'Program Bus Off Air',
+				description: 'Highlights when the program bus is off air (disconnected).',
+				defaultStyle: {
+					bgcolor: combineRgb(71, 85, 105),
+					color: combineRgb(255, 255, 255),
+				},
+				options: [],
+				callback: () => this.status.state === 'offAir',
 			},
 			audio_muted: {
 				type: 'boolean',
@@ -449,10 +526,18 @@ export default class OMTReceiverInstance extends InstanceBase {
 				],
 				feedbacks: [
 					{
-						feedbackId: 'program_source',
-						options: { source: src.name, includeHolding: true },
+						feedbackId: 'program_connecting',
+						options: { source: src.name },
 						style: {
-							bgcolor: combineRgb(255, 0, 0),
+							bgcolor: combineRgb(29, 78, 216),
+							color: combineRgb(255, 255, 255),
+						},
+					},
+					{
+						feedbackId: 'program_source',
+						options: { source: src.name, includeConnecting: false, includeHolding: false },
+						style: {
+							bgcolor: combineRgb(220, 38, 38),
 							color: combineRgb(255, 255, 255),
 						},
 					},
@@ -461,6 +546,14 @@ export default class OMTReceiverInstance extends InstanceBase {
 						options: { source: src.name },
 						style: {
 							bgcolor: combineRgb(217, 119, 6),
+							color: combineRgb(255, 255, 255),
+						},
+					},
+					{
+						feedbackId: 'program_suspended',
+						options: { source: src.name },
+						style: {
+							bgcolor: combineRgb(109, 40, 217),
 							color: combineRgb(255, 255, 255),
 						},
 					},
@@ -475,7 +568,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 				text: 'BLACK',
 				size: 'auto',
 				color: combineRgb(255, 255, 255),
-				bgcolor: combineRgb(20, 20, 20),
+				bgcolor: combineRgb(30, 30, 30),
 			},
 			steps: [
 				{
@@ -488,7 +581,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 					feedbackId: 'program_black',
 					options: {},
 					style: {
-						bgcolor: combineRgb(255, 0, 0),
+						bgcolor: combineRgb(220, 38, 38),
 						color: combineRgb(255, 255, 255),
 					},
 				},
@@ -502,7 +595,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 				text: 'OFF AIR',
 				size: 'auto',
 				color: combineRgb(255, 255, 255),
-				bgcolor: combineRgb(60, 20, 20),
+				bgcolor: combineRgb(30, 30, 30),
 			},
 			steps: [
 				{
@@ -510,7 +603,16 @@ export default class OMTReceiverInstance extends InstanceBase {
 					up: [],
 				},
 			],
-			feedbacks: [],
+			feedbacks: [
+				{
+					feedbackId: 'program_off_air',
+					options: {},
+					style: {
+						bgcolor: combineRgb(71, 85, 105),
+						color: combineRgb(255, 255, 255),
+					},
+				},
+			],
 		}
 
 		presets.audio_mute_toggle = {
