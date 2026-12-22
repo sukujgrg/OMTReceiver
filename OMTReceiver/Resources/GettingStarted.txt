@@ -2,13 +2,20 @@ Getting Started
 
 Start an OMT sender on the same network as your Apple TV. A separate compatible sender is required; this app does not supply video or subscribe to a content service. Ethernet is recommended for live reception.
 
-Choose a source in the Sources list. If it does not appear, choose Enter Address and supply the sender's actual host name or IP address and TCP port. Start with progressive 1920 by 1080, 8-bit SDR at 30 fps when checking a new setup. Rates through 60 fps are supported; sustained performance depends on your sender, network, Apple TV and HDMI format. Interlaced 8-bit sources with 480, 576 or 1080 lines are converted automatically for display. 4K input and 10-bit video are unsupported.
+Choose a source in the Sources list to put it on air on the clean-feed program bus. If it does not appear, choose Enter Address and supply the sender's actual host name or IP address and TCP port. Start with progressive 1920 by 1080, 8-bit SDR at 30 fps when checking a new setup. Rates through 60 fps are supported; sustained performance depends on your sender, network, Apple TV and HDMI format. Interlaced 8-bit sources with 480, 576 or 1080 lines are converted automatically for display. 4K input and 10-bit video are unsupported.
 
-Interlaced conversion can soften fine vertical detail. If interlaced motion appears to step backward, show the controls and change Field order to Bottom first. Top first is the default. Changing field order reconnects the same source.
+Interlaced conversion can soften fine vertical detail. If interlaced motion appears to step backward, press Back to open the main panel and change Field order to Bottom first. Top first is the default. Changing field order reconnects the same source.
 
-The video fills the screen while preserving its aspect ratio. Back, Play/Pause or arrow navigation opens the source strip. Browse with Left and Right, then press Select to switch picture and audio. Browsing leaves the current source playing. Back closes the strip; opening it again focuses the current source. Selecting the source already playing returns to the video without reconnecting. Favourite the current source to keep it near the front; select Unfavourite to remove it.
+While on air, the HDMI output is a clean feed with no overlays or status badges, preserving the source aspect ratio. Swipe, tap and Play/Pause are ignored so accidental remote touches do not disturb the output. Press Back once to open the main panel; press Back again from the main panel to leave the app to the Home Screen.
 
-Select Settings in the source strip for playback controls or to enter an address. Reconnect retries the chosen source; Disconnect stops it. Requested quality is a suggestion to the sender, which may use another quality for its connected receivers.
+OMT Receiver distinguishes three non-video states:
+- Holding (automatic on source loss): outputs clean blank black with no overlays, keeps the Apple TV awake, and retries the same source automatically until it returns.
+- Black (intentional clean-feed park): clears program tally, disconnects with no source, outputs clean blank black with no overlays, keeps the Apple TV awake, and does not auto-retry. Choose Black in the main panel or from Companion; press Back on the Siri Remote to open the main panel again.
+- Disconnect (Off Air): clears program tally, stops reception, shows the main panel on screen, and allows the Apple TV to sleep.
+
+In the main panel, Reconnect retries the active source. Requested quality is a suggestion to the sender, which may use another quality for its connected receivers.
+
+While OMT Receiver is in the foreground, it also runs an unauthenticated local HTTP and SSE control server (default TCP port 6490) for Bitfocus Companion on the same studio network. The Apple TV's active local address and port appear in the footer of the main panel.
 
 If there is no picture, confirm the sender is running, both devices can communicate, and local-network permission is allowed. The manual address must include the sender's port. If playback is uneven, test Ethernet and a lower sender rate. To display 60 unique pictures per second, the Apple TV HDMI output must also use a suitable refresh rate.
 

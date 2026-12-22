@@ -15,12 +15,20 @@ Tested on Apple TV running tvOS 26.6.1 (23L781).
 3. Launch OMT Receiver, allow local-network access if prompted, and select the
    sender in Sources. If Bonjour is unavailable, use Enter Address with that
    sender's actual `omt://HOST:PORT`; no developer-specific address is needed.
-4. The source appears full screen. Press Back or Play/Pause to open the source
-   strip. Browse with Left/Right and Select a source to switch picture and audio;
-   Close returns to video; Back opens Settings. Back again leaves the app to the
-   Home Screen. Select Settings for mute/reconnect/quality and Disconnect.
-   Disconnect stops reception.
-5. About opens Getting Started, Privacy Policy and bundled third-party licences.
+4. The source appears full screen as a clean feed with no overlays. Swipe and
+   Play/Pause are intentionally ignored on air. Press Back once to open the
+   main panel for switching sources, mute, quality, statistics, Reconnect, and
+   Disconnect. Choose Full Screen to return to the clean feed, or press Back
+   again from the main panel to leave the app to the Home Screen.
+5. Non-video states are distinct: if the active sender stops while on air, the
+   output enters Holding (clean black, Apple TV stays awake, auto-retries the
+   same source); choosing Black parks the clean feed on blank black with no
+   source and keeps the Apple TV awake; choosing Disconnect returns to the main
+   panel (off air) and allows the Apple TV to sleep.
+6. While in the foreground, the app also listens on local TCP port 6490 for
+   optional studio control from Bitfocus Companion on the same LAN; the active
+   address and port are shown in the main panel footer.
+7. About opens Getting Started, Privacy Policy and bundled third-party licences.
 
 The app does not provide a hosted stream or connect to a developer backend.
 A sender and network access are required to review reception. Before submission,

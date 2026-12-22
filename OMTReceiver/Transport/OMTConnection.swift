@@ -34,6 +34,7 @@ final class OMTConnection: @unchecked Sendable {
     private let onState: @Sendable (OMTConnectionState) -> Void
     private var lanes: [Role: Lane] = [:] // network queue only
     private var started = false
+    private var retiring = false // network queue only
     private var quality: OMTQuality = .default
     private var programTally = true
 
@@ -66,7 +67,79 @@ final class OMTConnection: @unchecked Sendable {
     /// never waits for TCP, decoding, or an already admitted callback to finish.
     func stop() {
         mailbox.close()
-        queue.async { [self] in cancelLanes() }
+        queue.async { [self] in
+            retiring = true
+            cancelLanes()
+        }
+    }
+
+    /// Closes admission immediately, sends Program=="false" with a clean TCP
+    /// write half-close if the video lane is ready, and waits for the frame to
+    /// be handed off to the kernel (or a 150 ms safety timeout) before returning.
+    func clearTallyAndStop() async {
+        mailbox.close()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                retiring = true
+                if let audioLane = lanes.removeValue(forKey: .audio) {
+                    audioLane.connection.stateUpdateHandler = nil
+                    audioLane.connection.cancel()
+                }
+                guard let videoLane = lanes[.video], videoLane.ready else {
+                    cancelLanes()
+                    continuation.resume()
+                    return
+                }
+                let connection = videoLane.connection
+                let drainQueue = queue
+                connection.stateUpdateHandler = nil
+                let completed = QueueFlag()
+                let timeout = DispatchWorkItem { [weak self] in
+                    guard !completed.value else { return }
+                    completed.value = true
+                    self?.lanes.removeValue(forKey: .video)
+                    connection.cancel()
+                    continuation.resume()
+                }
+                drainQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: timeout)
+                let frame = OMTCommands.frame(OMTCommands.tally(program: false))
+                connection.send(content: frame, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+                    guard !completed.value else { return }
+                    completed.value = true
+                    timeout.cancel()
+                    self?.lanes.removeValue(forKey: .video)
+                    if error != nil {
+                        connection.cancel()
+                        continuation.resume()
+                        return
+                    }
+                    continuation.resume()
+                    Self.drainAfterFinalSend(connection, on: drainQueue)
+                })
+            }
+        }
+    }
+
+    private static func drainAfterFinalSend(_ connection: NWConnection, on queue: DispatchQueue) {
+        let finished = QueueFlag()
+        let cap = DispatchWorkItem {
+            guard !finished.value else { return }
+            finished.value = true
+            connection.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + .seconds(1), execute: cap)
+        func readNext() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { _, _, complete, error in
+                guard !finished.value else { return }
+                if error != nil || complete {
+                    finished.value = true
+                    cap.cancel()
+                    return
+                }
+                readNext()
+            }
+        }
+        readNext()
     }
 
     func sendQuality(_ value: OMTQuality) {
@@ -85,12 +158,12 @@ final class OMTConnection: @unchecked Sendable {
         }
     }
 
-    private func admits(_ lane: Lane) -> Bool { mailbox.isOpen && lanes[lane.role] === lane }
+    private func admits(_ lane: Lane) -> Bool { !retiring && mailbox.isOpen && lanes[lane.role] === lane }
 
     private func changed(_ state: NWConnection.State, lane: Lane) {
         switch state {
         case .ready:
-            guard !lane.ready else { return }
+            guard !retiring, !lane.ready else { return }
             lane.ready = true
             if lane.role == .video {
                 send([OMTCommands.subscribeMetadata, OMTCommands.fullResolution, OMTCommands.subscribeVideo,
@@ -286,6 +359,10 @@ enum OMTRedirectMetadata {
         }
         return address
     }
+}
+
+private final class QueueFlag: @unchecked Sendable {
+    var value = false
 }
 
 private final class RedirectXMLDelegate: NSObject, XMLParserDelegate {

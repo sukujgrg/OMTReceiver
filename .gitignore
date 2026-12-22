@@ -27,3 +27,9 @@ Config/Signing.local.xcconfig
 # Python caches
 __pycache__/
 *.py[cod]
+
+# Companion module dependencies and build artifacts
+companion-module-omtreceiver/node_modules/
+companion-module-omtreceiver/pkg/
+companion-module-omtreceiver/*.tgz
+companion-module-omtreceiver/npm-debug.log*
