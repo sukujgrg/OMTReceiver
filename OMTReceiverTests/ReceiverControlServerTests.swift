@@ -139,6 +139,290 @@ final class ReceiverControlServerTests: XCTestCase {
         XCTAssertEqual(code, 200)
     }
 
+    func testMultiClientSSEFanOutDeliversUpdatesToAllClients() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let cam = OMTSource(id: "bonjour:cam._omt._tcp.local.", name: "Main Cam",
+                            endpoint: .hostPort(host: "127.0.0.1", port: 6411))
+        discovery.replaceDiscoveredSourcesForTesting([cam])
+
+        let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        let client1 = try await SSETestClient.connect(port: port)
+        defer { client1.close() }
+        let initial1 = try await client1.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(initial1["state"] as? String, "offAir")
+
+        let client2 = try await SSETestClient.connect(port: port)
+        defer { client2.close() }
+        let initial2 = try await client2.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(initial2["state"] as? String, "offAir")
+
+        session.cut(to: cam)
+        let cut1 = try await client1.nextStatusEvent(timeout: 5)
+        let cut2 = try await client2.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(cut1["state"] as? String, "connecting")
+        XCTAssertEqual(cut2["state"] as? String, "connecting")
+
+        session.cutToBlack()
+        let black1 = try await client1.nextStatusEvent(timeout: 5)
+        let black2 = try await client2.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(black1["state"] as? String, "black")
+        XCTAssertEqual(black2["state"] as? String, "black")
+    }
+
+    func testHoldingStateSerializesReasonOverHTTPAndSSE() async throws {
+        let initialLanes = expectation(description: "Initial OMT lanes accepted")
+        let omtServer = try await startOMTFixture(accepted: { count in
+            if count == 2 { initialLanes.fulfill() }
+        })
+        defer { omtServer.stop() }
+
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let source = try OMTSource.manual(address: "127.0.0.1:\(omtServer.port)")
+
+        let controlServer = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
+        defer { controlServer.stop() }
+        let port = try await startAndAwaitPort(controlServer)
+
+        let sseClient = try await SSETestClient.connect(port: port)
+        defer { sseClient.close() }
+        let initial = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(initial["state"] as? String, "offAir")
+
+        session.cut(to: source)
+        await fulfillment(of: [initialLanes], timeout: 5)
+
+        let holdingReached = expectation(description: "Session entered holding")
+        session.$program.filter {
+            if case .holding = $0 { return true }
+            return false
+        }.first().sink { _ in holdingReached.fulfill() }.store(in: &subscriptions)
+
+        omtServer.dropAllClients()
+        await fulfillment(of: [holdingReached], timeout: 5)
+
+        // Immediately verify HTTP status and SSE event within the 1 s retry window.
+        let (code, _, body) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/status")
+        XCTAssertEqual(code, 200)
+        let statusJSON = try decodeJSON(body)
+        XCTAssertEqual(statusJSON["state"] as? String, "holding")
+        XCTAssertEqual((statusJSON["source"] as? [String: Any])?["id"] as? String, source.id)
+        let httpReason = statusJSON["reason"] as? String
+        XCTAssertNotNil(httpReason)
+        XCTAssertFalse(httpReason?.isEmpty ?? true)
+
+        // Drain any earlier connecting/onAir SSE events until holding arrives.
+        var holdingEvent: [String: Any]?
+        for _ in 0..<5 {
+            let event = try await sseClient.nextStatusEvent(timeout: 5)
+            if event["state"] as? String == "holding" {
+                holdingEvent = event
+                break
+            }
+        }
+        let unwrappedEvent = try XCTUnwrap(holdingEvent, "SSE must deliver a holding status event.")
+        XCTAssertEqual((unwrappedEvent["source"] as? [String: Any])?["id"] as? String, source.id)
+        let sseReason = unwrappedEvent["reason"] as? String
+        XCTAssertNotNil(sseReason)
+        XCTAssertFalse(sseReason?.isEmpty ?? true)
+    }
+
+    func testHTTPErrorResponses400_404_413_And_503() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any,
+                                           maxConcurrentConnections: 1)
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        // 400 Bad Request: malformed JSON
+        let (badJSONCode, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut", body: "{not-json")
+        XCTAssertEqual(badJSONCode, 400)
+
+        // 400 Bad Request: empty source
+        let (emptySourceCode, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut",
+                                                        body: "{\"source\":\"   \"}")
+        XCTAssertEqual(emptySourceCode, 400)
+
+        // 404 Not Found: unknown path
+        let (unknownPathCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/unknown")
+        XCTAssertEqual(unknownPathCode, 404)
+
+        // 413 Payload Too Large: declared Content-Length > 8 KB
+        let declaredTooLarge = "POST /api/v1/cut HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: 9000\r\n\r\n"
+        let (declared413Code, _, _) = try await sendRawBytes(port: port, payload: Data(declaredTooLarge.utf8))
+        XCTAssertEqual(declared413Code, 413)
+
+        // 413 Payload Too Large: streamed payload > 8 KB
+        let oversizedBody = String(repeating: "a", count: 9_000)
+        let (streamed413Code, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut",
+                                                        body: oversizedBody)
+        XCTAssertEqual(streamed413Code, 413)
+
+        // 503 Service Unavailable: hold the 1 allowed slot with an SSE client, then send another request.
+        let sseClient = try await SSETestClient.connect(port: port)
+        defer { sseClient.close() }
+        _ = try await sseClient.nextStatusEvent(timeout: 5)
+
+        let (busyCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/status")
+        XCTAssertEqual(busyCode, 503)
+    }
+
+    func testIdleHTTPConnectionTimesOutWhileSSEClientSurvivesPastTimeout() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any,
+                                           maxConcurrentConnections: 1,
+                                           requestTimeout: .milliseconds(250))
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        // Open a stalled connection that never finishes HTTP headers, occupying the single slot.
+        let stalledConn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        let stalledQueue = DispatchQueue(label: "OMTReceiver.tests.stalled-http")
+        let stalledSent = expectation(description: "Partial HTTP headers sent")
+        stalledConn.stateUpdateHandler = { state in
+            if case .ready = state {
+                stalledConn.send(content: Data("GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n".utf8),
+                                 completion: .contentProcessed { _ in stalledSent.fulfill() })
+            }
+        }
+        stalledConn.start(queue: stalledQueue)
+        defer { stalledConn.cancel() }
+        await fulfillment(of: [stalledSent], timeout: 5)
+
+        // Wait past the 250 ms idle timeout; the stalled slot must be reclaimed.
+        try await Task.sleep(for: .milliseconds(450))
+        let (recoveredCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/status")
+        XCTAssertEqual(recoveredCode, 200)
+
+        // Now connect an SSE client and verify it survives past the 250 ms HTTP request timeout.
+        let sseClient = try await SSETestClient.connect(port: port)
+        defer { sseClient.close() }
+        let initial = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(initial["state"] as? String, "offAir")
+
+        try await Task.sleep(for: .milliseconds(450))
+        session.cutToBlack()
+        let blackEvent = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual(blackEvent["state"] as? String, "black")
+    }
+
+    func testMuteEndpointSetsTogglesAndBroadcastsOverSSE() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        let sseClient = try await SSETestClient.connect(port: port)
+        defer { sseClient.close() }
+        let initial = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual((initial["settings"] as? [String: Any])?["muted"] as? Bool, false)
+
+        // GET /api/v1/mute -> 405
+        let (methodCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/mute")
+        XCTAssertEqual(methodCode, 405)
+
+        // Malformed JSON -> 400
+        let (badCode, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/mute", body: "{bad")
+        XCTAssertEqual(badCode, 400)
+
+        // Explicit mute: true
+        let (muteCode, _, muteBody) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/mute",
+                                                        body: "{\"muted\":true}")
+        XCTAssertEqual(muteCode, 200)
+        let muteJSON = try decodeJSON(muteBody)
+        XCTAssertEqual((muteJSON["settings"] as? [String: Any])?["muted"] as? Bool, true)
+        XCTAssertTrue(session.muted)
+        let sseMuted = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual((sseMuted["settings"] as? [String: Any])?["muted"] as? Bool, true)
+
+        // Toggle with {} -> false
+        let (toggleCode, _, toggleBody) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/mute",
+                                                            body: "{}")
+        XCTAssertEqual(toggleCode, 200)
+        let toggleJSON = try decodeJSON(toggleBody)
+        XCTAssertEqual((toggleJSON["settings"] as? [String: Any])?["muted"] as? Bool, false)
+        XCTAssertFalse(session.muted)
+        let sseUnmuted = try await sseClient.nextStatusEvent(timeout: 5)
+        XCTAssertEqual((sseUnmuted["settings"] as? [String: Any])?["muted"] as? Bool, false)
+
+        // Explicit mute: false (no-op) then mute: true
+        let (unmuteCode, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/mute",
+                                                   body: "{\"muted\":false}")
+        XCTAssertEqual(unmuteCode, 200)
+        XCTAssertFalse(session.muted)
+    }
+
+    private func startOMTFixture(accepted: @escaping @Sendable (Int) -> Void = { _ in }) async throws -> IdleOMTServer {
+        let server = try IdleOMTServer(accepted: accepted)
+        let ready = expectation(description: "OMT TCP fixture ready")
+        server.start { ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 5)
+        return server
+    }
+
+    private func sendRawBytes(port: UInt16, payload: Data) async throws -> (Int, [String: String], Data) {
+        let rawResponse: Data = try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue(label: "OMTReceiver.tests.raw-http-client")
+            let conn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+            let box = ResponseCollector()
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(content: payload, completion: .contentProcessed { error in
+                        if let error {
+                            if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
+                            return
+                        }
+                        func receiveAll() {
+                            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, error in
+                                if let data { box.buffer.append(data) }
+                                if let error {
+                                    if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
+                                } else if isComplete {
+                                    if box.finish() { conn.cancel(); continuation.resume(returning: box.buffer) }
+                                } else {
+                                    receiveAll()
+                                }
+                            }
+                        }
+                        receiveAll()
+                    })
+                case .failed(let error):
+                    if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+        }
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        let range = try XCTUnwrap(rawResponse.range(of: separator))
+        let headerString = try XCTUnwrap(String(data: rawResponse[..<range.lowerBound], encoding: .utf8))
+        let lines = headerString.components(separatedBy: "\r\n")
+        let statusLine = try XCTUnwrap(lines.first)
+        let statusCode = try XCTUnwrap(Int(statusLine.split(separator: " ")[1]))
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+        return (statusCode, headers, Data(rawResponse[range.upperBound...]))
+    }
+
     private func startAndAwaitPort(_ server: ReceiverControlServer) async throws -> UInt16 {
         let ready = expectation(description: "Control server bound to ephemeral port")
         server.$state.compactMap(\.listeningPort).first().sink { _ in ready.fulfill() }.store(in: &subscriptions)

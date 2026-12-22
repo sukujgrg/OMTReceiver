@@ -10,5 +10,8 @@
   "dependencies": {
     "@companion-module/base": "^2.2.1"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@companion-module/tools": "^3.2.2"
+  }
 }

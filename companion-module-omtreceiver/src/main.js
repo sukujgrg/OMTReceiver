@@ -8,6 +8,8 @@ export default class OMTReceiverInstance extends InstanceBase {
 		this.config = { host: '', port: 6490 }
 		this.abortController = null
 		this.reconnectTimer = null
+		this.sseWatchdogTimer = null
+		this.sseWatchdogMs = 40000
 		this.reconnectAttempt = 0
 		this.destroyed = false
 		this.status = {
@@ -75,14 +77,23 @@ export default class OMTReceiverInstance extends InstanceBase {
 		return `http://${host}:${this.config.port}`
 	}
 
+	clearWatchdog() {
+		if (this.sseWatchdogTimer) {
+			clearTimeout(this.sseWatchdogTimer)
+			this.sseWatchdogTimer = null
+		}
+	}
+
 	stopSSE() {
+		this.clearWatchdog()
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer)
 			this.reconnectTimer = null
 		}
 		if (this.abortController) {
-			this.abortController.abort()
+			const controller = this.abortController
 			this.abortController = null
+			controller.abort()
 		}
 	}
 
@@ -95,44 +106,70 @@ export default class OMTReceiverInstance extends InstanceBase {
 		}
 		this.updateStatus(InstanceStatus.Connecting)
 		const controller = new AbortController()
+		const session = { controller, timedOut: false }
 		this.abortController = controller
-		this.runSSELoop(controller).catch((err) => {
-			if (this.destroyed || controller.signal.aborted) return
-			this.log('warn', `SSE stream error: ${err?.message ?? String(err)}`)
+		this.runSSELoop(session).catch((err) => {
+			if (this.destroyed || this.abortController !== controller) return
+			if (controller.signal.aborted && !session.timedOut) return
+			if (!session.timedOut) {
+				this.log('warn', `SSE stream error: ${err?.message ?? String(err)}`)
+			}
 			this.scheduleReconnect()
 		})
 	}
 
-	async runSSELoop(controller) {
-		const response = await fetch(`${this.baseUrl()}/api/v1/events`, {
-			headers: { Accept: 'text/event-stream' },
-			signal: controller.signal,
-		})
-		if (!response.ok || !response.body) {
-			throw new Error(`HTTP ${response.status} ${response.statusText}`)
-		}
-		this.reconnectAttempt = 0
-		this.updateStatus(InstanceStatus.Ok)
+	armWatchdog(session) {
+		this.clearWatchdog()
+		const timeoutMs = this.sseWatchdogMs ?? 40000
+		this.sseWatchdogTimer = setTimeout(() => {
+			this.sseWatchdogTimer = null
+			if (this.destroyed || this.abortController !== session.controller) return
+			session.timedOut = true
+			this.log('warn', `SSE stream timed out after ${timeoutMs} ms without data; reconnecting`)
+			session.controller.abort()
+		}, timeoutMs)
+	}
 
-		const reader = response.body.getReader()
-		const decoder = new TextDecoder()
-		let buffer = ''
+	async runSSELoop(session) {
+		const { controller } = session
+		try {
+			this.armWatchdog(session)
+			const response = await fetch(`${this.baseUrl()}/api/v1/events`, {
+				headers: { Accept: 'text/event-stream' },
+				signal: controller.signal,
+			})
+			if (!response.ok || !response.body) {
+				throw new Error(`HTTP ${response.status} ${response.statusText}`)
+			}
+			this.reconnectAttempt = 0
+			this.updateStatus(InstanceStatus.Ok)
+			this.armWatchdog(session)
 
-		while (!this.destroyed && !controller.signal.aborted) {
-			const { value, done } = await reader.read()
-			if (done) break
-			buffer += decoder.decode(value, { stream: true })
-			buffer = buffer.replace(/\r\n/g, '\n')
-			let boundary = buffer.indexOf('\n\n')
-			while (boundary !== -1) {
-				const rawEvent = buffer.slice(0, boundary)
-				buffer = buffer.slice(boundary + 2)
-				this.processSSEBlock(rawEvent)
-				boundary = buffer.indexOf('\n\n')
+			const reader = response.body.getReader()
+			const decoder = new TextDecoder()
+			let buffer = ''
+
+			while (!this.destroyed && !controller.signal.aborted) {
+				const { value, done } = await reader.read()
+				if (done) break
+				this.armWatchdog(session)
+				buffer += decoder.decode(value, { stream: true })
+				buffer = buffer.replace(/\r\n/g, '\n')
+				let boundary = buffer.indexOf('\n\n')
+				while (boundary !== -1) {
+					const rawEvent = buffer.slice(0, boundary)
+					buffer = buffer.slice(boundary + 2)
+					this.processSSEBlock(rawEvent)
+					boundary = buffer.indexOf('\n\n')
+				}
+			}
+		} finally {
+			if (this.abortController === controller) {
+				this.clearWatchdog()
 			}
 		}
 
-		if (!this.destroyed && !controller.signal.aborted) {
+		if (!this.destroyed && this.abortController === controller && (!controller.signal.aborted || session.timedOut)) {
 			this.scheduleReconnect()
 		}
 	}
@@ -183,7 +220,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 			this.updateDefinitions()
 		}
 		this.updateVariables()
-		this.checkFeedbacks('program_source', 'program_holding', 'program_black')
+		this.checkFeedbacks('program_source', 'program_holding', 'program_black', 'audio_muted')
 	}
 
 	sourceChoices() {
@@ -195,6 +232,16 @@ export default class OMTReceiverInstance extends InstanceBase {
 			choices.push({ id: '', label: '(No discovered sources — enter name or host:port)' })
 		}
 		return choices
+	}
+
+	holdingSourceChoices() {
+		return [
+			{ id: '', label: '(Any source)' },
+			...this.status.sources.map((src) => ({
+				id: src.name,
+				label: src.name,
+			})),
+		]
 	}
 
 	matchesProgramSource(query) {
@@ -214,6 +261,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 			program_state: { name: 'Program Bus State' },
 			program_source: { name: 'Program Bus Source' },
 			hold_reason: { name: 'Hold / Suspend Reason' },
+			audio_muted: { name: 'Audio Muted' },
 		})
 	}
 
@@ -222,6 +270,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 			program_state: this.status.state ?? 'offAir',
 			program_source: this.status.source?.name ?? '',
 			hold_reason: this.status.reason ?? '',
+			audio_muted: Boolean(this.status.settings?.muted),
 		})
 	}
 
@@ -260,6 +309,32 @@ export default class OMTReceiverInstance extends InstanceBase {
 				options: [],
 				callback: async () => {
 					await this.postCommand('/api/v1/disconnect', {})
+				},
+			},
+			set_mute: {
+				name: 'Set Audio Mute',
+				options: [
+					{
+						type: 'dropdown',
+						id: 'mode',
+						label: 'Mute Mode',
+						default: 'toggle',
+						choices: [
+							{ id: 'toggle', label: 'Toggle' },
+							{ id: 'mute', label: 'Mute (Audio Off)' },
+							{ id: 'unmute', label: 'Unmute (Audio On)' },
+						],
+					},
+				],
+				callback: async (action) => {
+					const mode = action.options?.mode ?? 'toggle'
+					if (mode === 'mute') {
+						await this.postCommand('/api/v1/mute', { muted: true })
+					} else if (mode === 'unmute') {
+						await this.postCommand('/api/v1/mute', { muted: false })
+					} else {
+						await this.postCommand('/api/v1/mute', {})
+					}
 				},
 			},
 		})
@@ -301,13 +376,27 @@ export default class OMTReceiverInstance extends InstanceBase {
 			program_holding: {
 				type: 'boolean',
 				name: 'Program Bus Holding (Source Loss)',
-				description: 'Highlights when the program bus is holding on blank black while reconnecting.',
+				description: 'Highlights when the program bus is holding on blank black while reconnecting (optionally scoped to a specific source).',
 				defaultStyle: {
 					bgcolor: combineRgb(217, 119, 6),
 					color: combineRgb(255, 255, 255),
 				},
-				options: [],
-				callback: () => this.status.state === 'holding',
+				options: [
+					{
+						type: 'dropdown',
+						id: 'source',
+						label: 'Source (leave empty for any holding source)',
+						default: '',
+						choices: this.holdingSourceChoices(),
+						allowCustom: true,
+					},
+				],
+				callback: (feedback) => {
+					if (this.status.state !== 'holding') return false
+					const target = String(feedback.options?.source ?? '').trim()
+					if (!target) return true
+					return this.matchesProgramSource(target)
+				},
 			},
 			program_black: {
 				type: 'boolean',
@@ -319,6 +408,17 @@ export default class OMTReceiverInstance extends InstanceBase {
 				},
 				options: [],
 				callback: () => this.status.state === 'black',
+			},
+			audio_muted: {
+				type: 'boolean',
+				name: 'Audio Muted',
+				description: 'Highlights when audio output is muted.',
+				defaultStyle: {
+					bgcolor: combineRgb(220, 38, 38),
+					color: combineRgb(255, 255, 255),
+				},
+				options: [],
+				callback: () => Boolean(this.status.settings?.muted),
 			},
 		})
 
@@ -358,7 +458,7 @@ export default class OMTReceiverInstance extends InstanceBase {
 					},
 					{
 						feedbackId: 'program_holding',
-						options: {},
+						options: { source: src.name },
 						style: {
 							bgcolor: combineRgb(217, 119, 6),
 							color: combineRgb(255, 255, 255),
@@ -413,6 +513,34 @@ export default class OMTReceiverInstance extends InstanceBase {
 			feedbacks: [],
 		}
 
+		presets.audio_mute_toggle = {
+			type: 'simple',
+			name: 'Audio Mute (Toggle)',
+			style: {
+				text: 'AUDIO\nON',
+				size: 'auto',
+				color: combineRgb(255, 255, 255),
+				bgcolor: combineRgb(22, 101, 52),
+			},
+			steps: [
+				{
+					down: [{ actionId: 'set_mute', options: { mode: 'toggle' } }],
+					up: [],
+				},
+			],
+			feedbacks: [
+				{
+					feedbackId: 'audio_muted',
+					options: {},
+					style: {
+						text: 'AUDIO\nMUTED',
+						bgcolor: combineRgb(220, 38, 38),
+						color: combineRgb(255, 255, 255),
+					},
+				},
+			],
+		}
+
 		const structure = []
 		if (sourcePresetIds.length > 0) {
 			structure.push({
@@ -425,6 +553,11 @@ export default class OMTReceiverInstance extends InstanceBase {
 			id: 'program_bus',
 			name: 'Program Bus',
 			definitions: ['cut_black', 'disconnect_bus'],
+		})
+		structure.push({
+			id: 'audio',
+			name: 'Audio',
+			definitions: ['audio_mute_toggle'],
 		})
 
 		this.setPresetDefinitions(structure, presets)

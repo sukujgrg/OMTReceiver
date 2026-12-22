@@ -31,7 +31,8 @@ enum ReceiverControlServerState: Equatable, Sendable {
 @MainActor
 final class ReceiverControlServer: ObservableObject {
     nonisolated static let defaultPort: NWEndpoint.Port = NWEndpoint.Port(rawValue: 6490)!
-    private nonisolated static let maxConcurrentConnections = 16
+    nonisolated static let defaultMaxConcurrentConnections = 16
+    nonisolated static let defaultRequestTimeout: Duration = .seconds(10)
     private nonisolated static let maxRequestBytes = 8 * 1_024
 
     @Published private(set) var state: ReceiverControlServerState = .stopped
@@ -42,21 +43,30 @@ final class ReceiverControlServer: ObservableObject {
     private let receiver: ReceiverSession
     private let discovery: OMTDiscovery
     private let requestedPort: NWEndpoint.Port
+    private let maxConcurrentConnections: Int
+    private let requestTimeout: Duration
     private let queue = DispatchQueue(label: "com.suku.OMTReceiver.control-server", qos: .userInitiated)
     private let logger = Logger(subsystem: "com.suku.OMTReceiver", category: "ControlServer")
 
     private var listener: NWListener?
     private var activeConnections: [UUID: NWConnection] = [:]
+    private var requestTimeouts: [UUID: Task<Void, Never>] = [:]
     private var sseClients: [UUID: NWConnection] = [:]
     private var subscriptions: Set<AnyCancellable> = []
     private var keepaliveTask: Task<Void, Never>?
     private var broadcastScheduled = false
     private var lastBroadcastJSON: String?
 
-    init(receiver: ReceiverSession, discovery: OMTDiscovery, port: NWEndpoint.Port = ReceiverControlServer.defaultPort) {
+    init(receiver: ReceiverSession,
+         discovery: OMTDiscovery,
+         port: NWEndpoint.Port = ReceiverControlServer.defaultPort,
+         maxConcurrentConnections: Int = ReceiverControlServer.defaultMaxConcurrentConnections,
+         requestTimeout: Duration = ReceiverControlServer.defaultRequestTimeout) {
         self.receiver = receiver
         self.discovery = discovery
         self.requestedPort = port
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.requestTimeout = requestTimeout
     }
 
     func start() {
@@ -134,6 +144,8 @@ final class ReceiverControlServer: ObservableObject {
         keepaliveTask = nil
         broadcastScheduled = false
         lastBroadcastJSON = nil
+        requestTimeouts.values.forEach { $0.cancel() }
+        requestTimeouts.removeAll()
         let connections = Array(activeConnections.values) + Array(sseClients.values)
         activeConnections.removeAll()
         sseClients.removeAll()
@@ -146,19 +158,34 @@ final class ReceiverControlServer: ObservableObject {
     deinit {
         listener?.cancel()
         keepaliveTask?.cancel()
+        requestTimeouts.values.forEach { $0.cancel() }
+        activeConnections.values.forEach { $0.cancel() }
+        sseClients.values.forEach { $0.cancel() }
     }
 
     // MARK: - Connection Handling
 
     private func accept(_ connection: NWConnection) {
-        guard activeConnections.count + sseClients.count < Self.maxConcurrentConnections else {
+        guard activeConnections.count + sseClients.count < maxConcurrentConnections else {
+            connection.start(queue: queue)
+            let safetyCancel = DispatchWorkItem {
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
+            queue.asyncAfter(deadline: .now() + .seconds(1), execute: safetyCancel)
             sendAndClose(connection, id: nil, status: "503 Service Unavailable",
                          contentType: "application/json",
-                         body: Self.encodeError("Too many active control connections."))
+                         body: Self.encodeError("Too many active control connections."),
+                         onComplete: { safetyCancel.cancel() })
             return
         }
         let id = UUID()
         activeConnections[id] = connection
+        let timeout = requestTimeout
+        requestTimeouts[id] = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.removeConnection(id)
+        }
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
@@ -171,6 +198,7 @@ final class ReceiverControlServer: ObservableObject {
     }
 
     private func removeConnection(_ id: UUID) {
+        requestTimeouts.removeValue(forKey: id)?.cancel()
         if let connection = activeConnections.removeValue(forKey: id) {
             connection.stateUpdateHandler = nil
             connection.cancel()
@@ -208,6 +236,12 @@ final class ReceiverControlServer: ObservableObject {
                     Task { @MainActor in self.removeConnection(id) }
                 } else {
                     self.readRequest(connection: connection, id: id, buffer: accumulated)
+                }
+            case .tooLarge(let message):
+                Task { @MainActor in
+                    self.sendAndClose(connection, id: id, status: "413 Payload Too Large",
+                                      contentType: "application/json",
+                                      body: Self.encodeError(message))
                 }
             case .invalid(let message):
                 Task { @MainActor in
@@ -265,7 +299,28 @@ final class ReceiverControlServer: ObservableObject {
             sendAndClose(connection, id: id, status: "200 OK",
                          contentType: "application/json", body: encodeStatusData())
 
-        case (_, "/api/v1/status"), (_, "/api/v1/events"), (_, "/api/v1/cut"), (_, "/api/v1/black"), (_, "/api/v1/disconnect"):
+        case ("POST", "/api/v1/mute"):
+            let payload: MuteRequest
+            if request.body.isEmpty {
+                payload = MuteRequest(muted: nil)
+            } else {
+                guard let decoded = try? JSONDecoder().decode(MuteRequest.self, from: request.body) else {
+                    sendAndClose(connection, id: id, status: "400 Bad Request",
+                                 contentType: "application/json",
+                                 body: Self.encodeError("Expected JSON body {\"muted\": true|false} or {} to toggle."))
+                    return
+                }
+                payload = decoded
+            }
+            if let muted = payload.muted {
+                receiver.muted = muted
+            } else {
+                receiver.muted.toggle()
+            }
+            sendAndClose(connection, id: id, status: "200 OK",
+                         contentType: "application/json", body: encodeStatusData())
+
+        case (_, "/api/v1/status"), (_, "/api/v1/events"), (_, "/api/v1/cut"), (_, "/api/v1/black"), (_, "/api/v1/disconnect"), (_, "/api/v1/mute"):
             sendAndClose(connection, id: id, status: "405 Method Not Allowed",
                          contentType: "application/json",
                          body: Self.encodeError("Method not allowed."))
@@ -277,8 +332,12 @@ final class ReceiverControlServer: ObservableObject {
         }
     }
 
-    private func sendAndClose(_ connection: NWConnection, id: UUID?, status: String, contentType: String, body: Data) {
-        if let id { activeConnections.removeValue(forKey: id) }
+    private func sendAndClose(_ connection: NWConnection, id: UUID?, status: String, contentType: String, body: Data,
+                              onComplete: (@Sendable () -> Void)? = nil) {
+        if let id {
+            requestTimeouts.removeValue(forKey: id)?.cancel()
+            activeConnections.removeValue(forKey: id)
+        }
         var header = "HTTP/1.1 \(status)\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(body.count)\r\n"
@@ -288,6 +347,7 @@ final class ReceiverControlServer: ObservableObject {
         response.append(body)
         connection.send(content: response, contentContext: .finalMessage, isComplete: true,
                         completion: .contentProcessed { _ in
+            onComplete?()
             connection.stateUpdateHandler = nil
             connection.cancel()
         })
@@ -296,10 +356,10 @@ final class ReceiverControlServer: ObservableObject {
     // MARK: - SSE
 
     private func upgradeToSSE(_ connection: NWConnection, id: UUID) {
+        requestTimeouts.removeValue(forKey: id)?.cancel()
         activeConnections.removeValue(forKey: id)
         sseClients[id] = connection
         let json = encodeStatusJSON()
-        lastBroadcastJSON = json
         var initial = "HTTP/1.1 200 OK\r\n"
         initial += "Content-Type: text/event-stream\r\n"
         initial += "Cache-Control: no-cache\r\n"
@@ -417,6 +477,10 @@ final class ReceiverControlServer: ObservableObject {
         let source: String
     }
 
+    private struct MuteRequest: Decodable {
+        let muted: Bool?
+    }
+
     private struct ErrorDTO: Encodable {
         let error: String
     }
@@ -467,6 +531,7 @@ final class ReceiverControlServer: ObservableObject {
     private enum ParseResult: Sendable {
         case complete(HTTPRequest)
         case incomplete
+        case tooLarge(String)
         case invalid(String)
     }
 
@@ -500,7 +565,7 @@ final class ReceiverControlServer: ObservableObject {
         let bodyStart = headerRange.upperBound
         let availableBody = data.endIndex - bodyStart
         if contentLength > maxRequestBytes || (bodyStart - data.startIndex) + contentLength > maxRequestBytes {
-            return .invalid("Request exceeds 8 KB limit.")
+            return .tooLarge("Request exceeds 8 KB limit.")
         }
         guard availableBody >= contentLength else { return .incomplete }
         let body = Data(data[bodyStart..<(bodyStart + contentLength)])

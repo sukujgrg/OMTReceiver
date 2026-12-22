@@ -26,18 +26,21 @@ The tvOS control server listens on the local network **without authentication** 
   - Cutting an unknown source name returns `404 Not Found` and leaves the current program source untouched.
 - **Cut to Black (`cut_black`)**: Parks the program bus on clean blank black (`POST /api/v1/black`), clearing program tally and keeping the Apple TV awake without showing the main panel UI.
 - **Disconnect (`disconnect`)**: Takes the program bus off air (`POST /api/v1/disconnect`), clearing program tally, revealing the main panel UI, and allowing Apple TV sleep.
+- **Set Audio Mute (`set_mute`)**: Toggles, mutes, or unmutes audio output (`POST /api/v1/mute`).
 
 ### Feedbacks
 
 - **Program Source Active (`program_source`)**: Lights red (`#FF0000`, white text) when the selected source is active on the program bus (`connecting`, `onAir`, and by default `holding`; uncheck **Include holding state** to turn off during source-loss hold).
-- **Program Bus Holding (`program_holding`)**: Lights amber (`#D97706`) when the program bus is holding on blank black while reconnecting.
+- **Program Bus Holding (`program_holding`)**: Lights amber (`#D97706`) when the program bus is holding on blank black while reconnecting. Leave **Source** empty (`(Any source)`) to light on any holding source, or select/enter a source to scope the feedback (generated source presets scope this automatically to their own source).
 - **Program Bus Black (`program_black`)**: Lights red (`#FF0000`, white text) when the program bus is intentionally parked on clean black (`state === 'black'`).
+- **Audio Muted (`audio_muted`)**: Lights red (`#DC2626`, white text) when audio output is muted.
 
 ### Variables
 
 - `$(omtreceiver:program_state)` — Current state (`offAir`, `black`, `connecting`, `onAir`, `holding`, `suspended`).
 - `$(omtreceiver:program_source)` — Name of the active program bus source (empty when off air or black).
 - `$(omtreceiver:hold_reason)` — Hold or suspend reason message, if any.
+- `$(omtreceiver:audio_muted)` — Whether audio output is currently muted (`true` / `false`).
 
 ### Packaging Note
 

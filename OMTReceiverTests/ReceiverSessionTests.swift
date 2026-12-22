@@ -726,7 +726,7 @@ private final class OrderedMetadataLog: @unchecked Sendable {
 }
 
 /// Holds accepted TCP lanes and parses incoming OMT metadata frames (e.g. tally).
-private final class IdleOMTServer: @unchecked Sendable {
+internal final class IdleOMTServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "OMTReceiver.tests.listener")
     private var clients: [NWConnection] = []

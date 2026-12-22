@@ -14,7 +14,7 @@ cd companion-module-omtreceiver
 make package
 ```
 
-This installs production dependencies (if needed) and creates `companion-module-omtreceiver-<version>.tgz`. Run `make clean` to remove generated archives.
+This installs dependencies (if needed) and runs `@companion-module/tools` (`companion-module-build`) to create `omtreceiver-<version>.tgz`. Run `make clean` to remove generated archives.
 
 ## Install in Companion
 
@@ -25,8 +25,8 @@ This installs production dependencies (if needed) and creates `companion-module-
 
 Add the **OMT Receiver (Apple TV)** connection and enter the Apple TV's IP address and control port (default `6490`) shown in the tvOS main panel footer.
 
-- **Actions**: `Cut to OMT Source`, `Cut to Black`, `Disconnect Program Bus`
-- **Feedbacks**: `Program Source Active`, `Program Bus Holding`, `Program Bus Black`
-- **Variables**: `program_state`, `program_source`, `hold_reason`
+- **Actions**: `Cut to OMT Source`, `Cut to Black`, `Disconnect Program Bus`, `Set Audio Mute`
+- **Feedbacks**: `Program Source Active`, `Program Bus Holding` (any source or scoped per source), `Program Bus Black`, `Audio Muted`
+- **Variables**: `program_state`, `program_source`, `hold_reason`, `audio_muted`
 
 > **Note:** The tvOS control server is unauthenticated on the local LAN while OMT Receiver is in the foreground. Use only on trusted studio networks.
