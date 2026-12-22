@@ -95,18 +95,16 @@ final class OMTConnection: @unchecked Sendable {
                 connection.stateUpdateHandler = nil
                 let completed = QueueFlag()
                 let timeout = DispatchWorkItem { [weak self] in
-                    guard !completed.value else { return }
-                    completed.value = true
+                    guard completed.complete() else { return }
                     self?.lanes.removeValue(forKey: .video)
                     connection.cancel()
                     continuation.resume()
                 }
+                completed.timeout = timeout
                 drainQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: timeout)
                 let frame = OMTCommands.frame(OMTCommands.tally(program: false))
                 connection.send(content: frame, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
-                    guard !completed.value else { return }
-                    completed.value = true
-                    timeout.cancel()
+                    guard completed.complete() else { return }
                     self?.lanes.removeValue(forKey: .video)
                     if error != nil {
                         connection.cancel()
@@ -123,17 +121,16 @@ final class OMTConnection: @unchecked Sendable {
     private static func drainAfterFinalSend(_ connection: NWConnection, on queue: DispatchQueue) {
         let finished = QueueFlag()
         let cap = DispatchWorkItem {
-            guard !finished.value else { return }
-            finished.value = true
+            guard finished.complete() else { return }
             connection.cancel()
         }
+        finished.timeout = cap
         queue.asyncAfter(deadline: .now() + .seconds(1), execute: cap)
         func readNext() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { _, _, complete, error in
                 guard !finished.value else { return }
                 if error != nil || complete {
-                    finished.value = true
-                    cap.cancel()
+                    _ = finished.complete()
                     return
                 }
                 readNext()
@@ -363,6 +360,15 @@ enum OMTRedirectMetadata {
 
 private final class QueueFlag: @unchecked Sendable {
     var value = false
+    var timeout: DispatchWorkItem?
+
+    func complete() -> Bool {
+        guard !value else { return false }
+        value = true
+        timeout?.cancel()
+        timeout = nil
+        return true
+    }
 }
 
 private final class RedirectXMLDelegate: NSObject, XMLParserDelegate {
