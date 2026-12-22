@@ -1,0 +1,9 @@
+{
+  "id" : "452f820f-c99b-47ef-a75a-6e6463f7d82e",
+  "targets" : [
+    {
+      "id" : "243e32e5-a31f-47ab-8ce3-c688521dce5a",
+      "name" : "OMTReceiver"
+    }
+  ]
+}
