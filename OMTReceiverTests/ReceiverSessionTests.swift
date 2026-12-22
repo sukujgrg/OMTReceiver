@@ -202,11 +202,13 @@ final class ReceiverSessionTests: XCTestCase {
         let tallyOn = expectation(description: "Program tally set on")
         let tallyOff = expectation(description: "Program tally cleared on cut to black")
         let resumedLanes = expectation(description: "Re-cutting from black opens new lanes")
+        let tallyOnGate = OneShotGate()
+        let tallyOffGate = OneShotGate()
         let server = try await makeServer(accepted: { count in
             if count == 4 { resumedLanes.fulfill() }
         }, onMetadata: { xml in
-            if xml == OMTCommands.tally(program: true) { tallyOn.fulfill() }
-            if xml == OMTCommands.tally(program: false) { tallyOff.fulfill() }
+            if xml == OMTCommands.tally(program: true), tallyOnGate.enter() { tallyOn.fulfill() }
+            if xml == OMTCommands.tally(program: false), tallyOffGate.enter() { tallyOff.fulfill() }
         })
         defer { server.stop() }
 
@@ -713,6 +715,19 @@ final class ReceiverSessionTests: XCTestCase {
     }
 }
 
+private final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+
+    func enter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !entered else { return false }
+        entered = true
+        return true
+    }
+}
+
 private final class OrderedMetadataLog: @unchecked Sendable {
     struct Entry { let source: String; let xml: String }
     private let lock = NSLock()
@@ -735,8 +750,10 @@ internal final class IdleOMTServer: @unchecked Sendable {
     private let onMetadata: @Sendable (String) -> Void
     private var acceptedCount = 0
     private var nextAcceptHandler: (@Sendable () -> Void)?
+    private var stopped = false
     var port: UInt16 { listener.port!.rawValue }
     var acceptedConnectionCount: Int { lock.lock(); defer { lock.unlock() }; return acceptedCount }
+    private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
     var onNextAccept: (@Sendable () -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return nextAcceptHandler }
         set { lock.lock(); nextAcceptHandler = newValue; lock.unlock() }
@@ -754,14 +771,19 @@ internal final class IdleOMTServer: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.lock.lock()
+            guard !self.stopped else {
+                self.lock.unlock()
+                connection.cancel()
+                return
+            }
             self.acceptedCount += 1
             let count = self.acceptedCount
             let next = self.nextAcceptHandler
             self.nextAcceptHandler = nil
+            self.clients.append(connection)
             self.lock.unlock()
             self.accepted(count)
             next?()
-            self.clients.append(connection)
             connection.start(queue: self.queue)
             self.readLoop(connection, parser: OMTProtocolParser())
         }
@@ -770,16 +792,16 @@ internal final class IdleOMTServer: @unchecked Sendable {
 
     private func readLoop(_ connection: NWConnection, parser: OMTProtocolParser) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+            guard let self, !self.isStopped else { connection.cancel(); return }
             var currentParser = parser
             if let data, !data.isEmpty {
                 try? currentParser.append(data) { packet in
-                    if case .metadata(let xml) = packet {
+                    if case .metadata(let xml) = packet, !self.isStopped {
                         self.onMetadata(xml)
                     }
                 }
             }
-            if error == nil && !isComplete {
+            if error == nil && !isComplete && !self.isStopped {
                 self.readLoop(connection, parser: currentParser)
             } else {
                 connection.cancel()
@@ -788,15 +810,24 @@ internal final class IdleOMTServer: @unchecked Sendable {
     }
 
     func dropAllClients() {
-        queue.async { [self] in
-            clients.forEach { $0.cancel() }
-            clients.removeAll()
-        }
+        lock.lock()
+        let active = clients
+        clients.removeAll()
+        lock.unlock()
+        active.forEach { $0.cancel() }
     }
 
     func stop() {
+        lock.lock()
+        stopped = true
+        nextAcceptHandler = nil
+        let active = clients
+        clients.removeAll()
+        lock.unlock()
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
         listener.cancel()
-        dropAllClients()
+        active.forEach { $0.cancel() }
     }
 }
 

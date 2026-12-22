@@ -9,13 +9,16 @@ final class ReceiverControlServerTests: XCTestCase {
     private var subscriptions: Set<AnyCancellable> = []
 
     func testStatusCutDisconnectAndUnknownSource404() async throws {
+        let omtServer1 = try await startOMTFixture()
+        let omtServer2 = try await startOMTFixture()
+        defer { omtServer1.stop(); omtServer2.stop() }
         let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let discovery = OMTDiscovery()
         let cam1 = OMTSource(id: "bonjour:cam1._omt._tcp.local.", name: "Studio Cam 1",
-                             endpoint: .hostPort(host: "127.0.0.1", port: 6401))
+                             endpoint: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: omtServer1.port)!))
         let cam2 = OMTSource(id: "bonjour:cam2._omt._tcp.local.", name: "Studio Cam 2",
-                             endpoint: .hostPort(host: "127.0.0.1", port: 6402))
+                             endpoint: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: omtServer2.port)!))
         discovery.replaceDiscoveredSourcesForTesting([cam1, cam2])
 
         let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
@@ -57,11 +60,14 @@ final class ReceiverControlServerTests: XCTestCase {
         XCTAssertEqual(session.program, .connecting(cam2), "Unknown source cut must not disturb the program bus.")
 
         // 5. POST /api/v1/cut with manual host:port address
+        let manualServer = try await startOMTFixture()
+        defer { manualServer.stop() }
+        let manualAddress = "127.0.0.1:\(manualServer.port)"
         let (manualCode, _, manualBody) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut",
-                                                            body: "{\"source\":\"127.0.0.1:6455\"}")
+                                                            body: "{\"source\":\"\(manualAddress)\"}")
         XCTAssertEqual(manualCode, 200)
         let manualJSON = try decodeJSON(manualBody)
-        XCTAssertEqual((manualJSON["source"] as? [String: Any])?["id"] as? String, "manual:127.0.0.1:6455")
+        XCTAssertEqual((manualJSON["source"] as? [String: Any])?["id"] as? String, "manual:\(manualAddress)")
 
         // 6. GET /api/v1/black -> 405 Method Not Allowed
         let (blackMethodCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/black")
@@ -85,11 +91,13 @@ final class ReceiverControlServerTests: XCTestCase {
     }
 
     func testSSEEventsStreamDeliversInitialSnapshotAndLiveUpdates() async throws {
+        let omtServer = try await startOMTFixture()
+        defer { omtServer.stop() }
         let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let discovery = OMTDiscovery()
         let cam = OMTSource(id: "bonjour:cam._omt._tcp.local.", name: "Main Cam",
-                            endpoint: .hostPort(host: "127.0.0.1", port: 6410))
+                            endpoint: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: omtServer.port)!))
         discovery.replaceDiscoveredSourcesForTesting([cam])
 
         let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
@@ -140,11 +148,13 @@ final class ReceiverControlServerTests: XCTestCase {
     }
 
     func testMultiClientSSEFanOutDeliversUpdatesToAllClients() async throws {
+        let omtServer = try await startOMTFixture()
+        defer { omtServer.stop() }
         let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
         defer { session.disconnect() }
         let discovery = OMTDiscovery()
         let cam = OMTSource(id: "bonjour:cam._omt._tcp.local.", name: "Main Cam",
-                            endpoint: .hostPort(host: "127.0.0.1", port: 6411))
+                            endpoint: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: omtServer.port)!))
         discovery.replaceDiscoveredSourcesForTesting([cam])
 
         let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any)
@@ -260,8 +270,8 @@ final class ReceiverControlServerTests: XCTestCase {
         let (declared413Code, _, _) = try await sendRawBytes(port: port, payload: Data(declaredTooLarge.utf8))
         XCTAssertEqual(declared413Code, 413)
 
-        // 413 Payload Too Large: streamed payload > 8 KB
-        let oversizedBody = String(repeating: "a", count: 9_000)
+        // 413 Payload Too Large: streamed payload > 8 KB (also exercises drain-after-send without TCP RST)
+        let oversizedBody = String(repeating: "a", count: 32_000)
         let (streamed413Code, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut",
                                                         body: oversizedBody)
         XCTAssertEqual(streamed413Code, 413)
@@ -273,6 +283,55 @@ final class ReceiverControlServerTests: XCTestCase {
 
         let (busyCode, _, _) = try await rawHTTP(port: port, method: "GET", path: "/api/v1/status")
         XCTAssertEqual(busyCode, 503)
+    }
+
+    func testOversizedBodyDrainDoesNotResetAndStopCancelsDrainingConnections() async throws {
+        let session = ReceiverSession(applicationResources: ReceiverApplicationResources(idleTimerHandler: { _ in }))
+        defer { session.disconnect() }
+        let discovery = OMTDiscovery()
+        // Use a 5 s drain grace so the teardown check below can only pass if
+        // server.stop() actively cancels the draining socket (1 s timeout < 5 s).
+        let server = ReceiverControlServer(receiver: session, discovery: discovery, port: .any,
+                                           drainGraceTimeout: .seconds(5))
+        defer { server.stop() }
+        let port = try await startAndAwaitPort(server)
+
+        // Repeatedly send a 32 KB body so unread bytes remain in the server's
+        // socket buffer when it replies 413; draining must avoid TCP RSTs.
+        let oversizedBody = String(repeating: "x", count: 32_000)
+        for _ in 0..<5 {
+            let (code, _, _) = try await rawHTTP(port: port, method: "POST", path: "/api/v1/cut",
+                                                 body: oversizedBody)
+            XCTAssertEqual(code, 413)
+        }
+
+        // Open a client that reads the 200 response but never closes its write half,
+        // leaving the server socket actively draining (5 s grace timeout).
+        let queue = DispatchQueue(label: "OMTReceiver.tests.drain-teardown")
+        let conn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        defer { conn.cancel() }
+        let gotResponse = expectation(description: "Received HTTP 200 response")
+        let responseGate = DrainTestGate()
+        conn.stateUpdateHandler = { state in
+            if case .ready = state {
+                let req = "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                conn.send(content: Data(req.utf8), completion: .contentProcessed { _ in
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                        if let data, !data.isEmpty, responseGate.enter() {
+                            gotResponse.fulfill()
+                        }
+                    }
+                })
+            }
+        }
+        conn.start(queue: queue)
+        await fulfillment(of: [gotResponse], timeout: 5)
+
+        // Confirm the server is still tracking the open draining socket, then
+        // verify server.stop() cancels and clears it immediately (well before 5 s).
+        XCTAssertEqual(server.closingConnectionCountForTesting, 1)
+        server.stop()
+        XCTAssertEqual(server.closingConnectionCountForTesting, 0)
     }
 
     func testIdleHTTPConnectionTimesOutWhileSSEClientSurvivesPastTimeout() async throws {
@@ -380,7 +439,8 @@ final class ReceiverControlServerTests: XCTestCase {
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    conn.send(content: payload, completion: .contentProcessed { error in
+                    conn.send(content: payload, contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { error in
                         if let error {
                             if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
                             return
@@ -452,7 +512,8 @@ final class ReceiverControlServerTests: XCTestCase {
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    conn.send(content: payload, completion: .contentProcessed { error in
+                    conn.send(content: payload, contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { error in
                         if let error {
                             if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
                             return
@@ -494,6 +555,18 @@ final class ReceiverControlServerTests: XCTestCase {
             }
         }
         return (statusCode, headers, Data(rawResponse[range.upperBound...]))
+    }
+}
+
+private final class DrainTestGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    func enter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !entered else { return false }
+        entered = true
+        return true
     }
 }
 

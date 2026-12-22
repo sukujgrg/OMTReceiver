@@ -33,23 +33,28 @@ final class ReceiverControlServer: ObservableObject {
     nonisolated static let defaultPort: NWEndpoint.Port = NWEndpoint.Port(rawValue: 6490)!
     nonisolated static let defaultMaxConcurrentConnections = 16
     nonisolated static let defaultRequestTimeout: Duration = .seconds(10)
+    nonisolated static let defaultDrainGraceTimeout: Duration = .milliseconds(250)
     private nonisolated static let maxRequestBytes = 8 * 1_024
 
     @Published private(set) var state: ReceiverControlServerState = .stopped
     var listeningPort: UInt16? { state.listeningPort }
     var localAddress: String? { state.localAddress }
     var bindError: String? { state.bindError }
+    var closingConnectionCountForTesting: Int { closingConnections.count }
 
     private let receiver: ReceiverSession
     private let discovery: OMTDiscovery
     private let requestedPort: NWEndpoint.Port
     private let maxConcurrentConnections: Int
+    private let maxClosingConnections: Int
     private let requestTimeout: Duration
+    private let drainGraceTimeout: Duration
     private let queue = DispatchQueue(label: "com.suku.OMTReceiver.control-server", qos: .userInitiated)
     private let logger = Logger(subsystem: "com.suku.OMTReceiver", category: "ControlServer")
 
     private var listener: NWListener?
     private var activeConnections: [UUID: NWConnection] = [:]
+    private var closingConnections: [UUID: (connection: NWConnection, task: Task<Void, Never>, finished: DrainFlag)] = [:]
     private var requestTimeouts: [UUID: Task<Void, Never>] = [:]
     private var sseClients: [UUID: NWConnection] = [:]
     private var subscriptions: Set<AnyCancellable> = []
@@ -61,12 +66,16 @@ final class ReceiverControlServer: ObservableObject {
          discovery: OMTDiscovery,
          port: NWEndpoint.Port = ReceiverControlServer.defaultPort,
          maxConcurrentConnections: Int = ReceiverControlServer.defaultMaxConcurrentConnections,
-         requestTimeout: Duration = ReceiverControlServer.defaultRequestTimeout) {
+         requestTimeout: Duration = ReceiverControlServer.defaultRequestTimeout,
+         drainGraceTimeout: Duration = ReceiverControlServer.defaultDrainGraceTimeout) {
         self.receiver = receiver
         self.discovery = discovery
         self.requestedPort = port
-        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        let clampedMax = max(1, maxConcurrentConnections)
+        self.maxConcurrentConnections = clampedMax
+        self.maxClosingConnections = max(clampedMax * 2, 8)
         self.requestTimeout = requestTimeout
+        self.drainGraceTimeout = drainGraceTimeout
     }
 
     func start() {
@@ -146,6 +155,14 @@ final class ReceiverControlServer: ObservableObject {
         lastBroadcastJSON = nil
         requestTimeouts.values.forEach { $0.cancel() }
         requestTimeouts.removeAll()
+        let closing = Array(closingConnections.values)
+        closingConnections.removeAll()
+        for entry in closing {
+            _ = entry.finished.markFinished()
+            entry.task.cancel()
+            entry.connection.stateUpdateHandler = nil
+            entry.connection.cancel()
+        }
         let connections = Array(activeConnections.values) + Array(sseClients.values)
         activeConnections.removeAll()
         sseClients.removeAll()
@@ -159,6 +176,11 @@ final class ReceiverControlServer: ObservableObject {
         listener?.cancel()
         keepaliveTask?.cancel()
         requestTimeouts.values.forEach { $0.cancel() }
+        for entry in closingConnections.values {
+            _ = entry.finished.markFinished()
+            entry.task.cancel()
+            entry.connection.cancel()
+        }
         activeConnections.values.forEach { $0.cancel() }
         sseClients.values.forEach { $0.cancel() }
     }
@@ -167,16 +189,14 @@ final class ReceiverControlServer: ObservableObject {
 
     private func accept(_ connection: NWConnection) {
         guard activeConnections.count + sseClients.count < maxConcurrentConnections else {
-            connection.start(queue: queue)
-            let safetyCancel = DispatchWorkItem {
-                connection.stateUpdateHandler = nil
+            guard closingConnections.count < maxClosingConnections else {
                 connection.cancel()
+                return
             }
-            queue.asyncAfter(deadline: .now() + .seconds(1), execute: safetyCancel)
+            connection.start(queue: queue)
             sendAndClose(connection, id: nil, status: "503 Service Unavailable",
                          contentType: "application/json",
-                         body: Self.encodeError("Too many active control connections."),
-                         onComplete: { safetyCancel.cancel() })
+                         body: Self.encodeError("Too many active control connections."))
             return
         }
         let id = UUID()
@@ -332,12 +352,21 @@ final class ReceiverControlServer: ObservableObject {
         }
     }
 
-    private func sendAndClose(_ connection: NWConnection, id: UUID?, status: String, contentType: String, body: Data,
-                              onComplete: (@Sendable () -> Void)? = nil) {
+    private func sendAndClose(_ connection: NWConnection, id: UUID?, status: String, contentType: String, body: Data) {
         if let id {
             requestTimeouts.removeValue(forKey: id)?.cancel()
             activeConnections.removeValue(forKey: id)
         }
+        connection.stateUpdateHandler = nil
+        let closeID = id ?? UUID()
+        let finished = DrainFlag()
+        let sendSafetyTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            if finished.markFinished() {
+                self?.finishClosing(closeID)
+            }
+        }
+        closingConnections[closeID] = (connection: connection, task: sendSafetyTask, finished: finished)
         var header = "HTTP/1.1 \(status)\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(body.count)\r\n"
@@ -346,11 +375,55 @@ final class ReceiverControlServer: ObservableObject {
         var response = Data(header.utf8)
         response.append(body)
         connection.send(content: response, contentContext: .finalMessage, isComplete: true,
-                        completion: .contentProcessed { _ in
-            onComplete?()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
+                        completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                if finished.markFinished() {
+                    Task { @MainActor [weak self] in self?.finishClosing(closeID) }
+                }
+                return
+            }
+            // Drain incoming bytes until the peer closes (FIN) or a short grace
+            // deadline expires so unread request bytes do not trigger a TCP RST
+            // before the client reads the response (e.g. HTTP 413/503).
+            Task { @MainActor [weak self] in
+                guard let self, self.closingConnections[closeID] != nil, !finished.isFinished else { return }
+                self.closingConnections[closeID]?.task.cancel()
+                let graceTimeout = self.drainGraceTimeout
+                let graceTask = Task { [weak self] in
+                    do { try await Task.sleep(for: graceTimeout) } catch { return }
+                    if finished.markFinished() {
+                        self?.finishClosing(closeID)
+                    }
+                }
+                self.closingConnections[closeID] = (connection: connection, task: graceTask, finished: finished)
+                Self.drainUntilClose(connection, finished: finished) { [weak self] in
+                    Task { @MainActor [weak self] in self?.finishClosing(closeID) }
+                }
+            }
         })
+    }
+
+    private func finishClosing(_ closeID: UUID) {
+        guard let entry = closingConnections.removeValue(forKey: closeID) else { return }
+        _ = entry.finished.markFinished()
+        entry.task.cancel()
+        entry.connection.stateUpdateHandler = nil
+        entry.connection.cancel()
+    }
+
+    private nonisolated static func drainUntilClose(_ connection: NWConnection, finished: DrainFlag,
+                                                    onDone: @escaping @Sendable () -> Void) {
+        guard !finished.isFinished else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, isComplete, error in
+            guard !finished.isFinished else { return }
+            if isComplete || error != nil {
+                if finished.markFinished() {
+                    onDone()
+                }
+            } else {
+                Self.drainUntilClose(connection, finished: finished, onDone: onDone)
+            }
+        }
     }
 
     // MARK: - SSE
@@ -570,6 +643,25 @@ final class ReceiverControlServer: ObservableObject {
         guard availableBody >= contentLength else { return .incomplete }
         let body = Data(data[bodyStart..<(bodyStart + contentLength)])
         return .complete(HTTPRequest(method: method, path: path, body: body))
+    }
+
+    private final class DrainFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+
+        var isFinished: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return finished
+        }
+
+        func markFinished() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return false }
+            finished = true
+            return true
+        }
     }
 
     // MARK: - Local LAN Address Enumeration
