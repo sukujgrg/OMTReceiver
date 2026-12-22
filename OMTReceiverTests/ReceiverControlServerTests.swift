@@ -445,7 +445,7 @@ final class ReceiverControlServerTests: XCTestCase {
                             if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
                             return
                         }
-                        func receiveAll() {
+                        @Sendable func receiveAll() {
                             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, error in
                                 if let data { box.buffer.append(data) }
                                 if let error {
@@ -614,7 +614,7 @@ final class ReceiverControlServerTests: XCTestCase {
         defer { session.disconnect() }
         let discovery = OMTDiscovery()
         let store = MockListenerStore()
-        var factoryCalls = 0
+        let factoryCalls = AtomicCounter()
 
         let server = ReceiverControlServer(
             receiver: session,
@@ -623,8 +623,7 @@ final class ReceiverControlServerTests: XCTestCase {
             cancelFallbackTimeout: .milliseconds(40),
             bindRetryDelays: [.milliseconds(30), .milliseconds(30)],
             listenerFactory: { _, port in
-                factoryCalls += 1
-                if factoryCalls == 2 {
+                if factoryCalls.increment() == 2 {
                     throw POSIXError(.EADDRINUSE)
                 }
                 return store.makeListener(port: port)
@@ -826,8 +825,7 @@ final class ReceiverControlServerTests: XCTestCase {
             request += "Content-Type: application/json\r\nContent-Length: \(bodyData.count)\r\n"
         }
         request += "\r\n"
-        var payload = Data(request.utf8)
-        payload.append(bodyData)
+        let payload = Data(request.utf8) + bodyData
 
         let rawResponse: Data = try await withCheckedThrowingContinuation { continuation in
             let queue = DispatchQueue(label: "OMTReceiver.tests.http-client")
@@ -842,7 +840,7 @@ final class ReceiverControlServerTests: XCTestCase {
                             if box.finish() { conn.cancel(); continuation.resume(throwing: error) }
                             return
                         }
-                        func receiveAll() {
+                        @Sendable func receiveAll() {
                             conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, error in
                                 if let data { box.buffer.append(data) }
                                 if let error {
@@ -950,6 +948,17 @@ private final class DrainTestGate: @unchecked Sendable {
         guard !entered else { return false }
         entered = true
         return true
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
     }
 }
 
