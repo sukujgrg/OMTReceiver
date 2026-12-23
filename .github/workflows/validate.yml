@@ -17,9 +17,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check generated project and public pages
+      - name: Check generated public pages
         run: |
-          make project site
+          make site
           git diff --exit-code
       - name: Check distribution inputs and tool regressions
         run: make check

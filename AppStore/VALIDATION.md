@@ -311,16 +311,13 @@ actual-source channel regressions are retained in
 
 ### Repository release cleanup
 
-The generated project now contains no developer-specific signing-team assignments.
+The Xcode project contains no developer-specific signing-team assignments.
 The original team remains in the ignored `Config/Signing.local.xcconfig`, inherited
 by Debug and Release. Provenance records retain checkout directory names instead
 of absolute machine paths. Signing instructions now use the ignored override.
 
-`make project site check` passes, including the unchanged public-source audit and
-all 14 tooling regressions. The project, both schemes and six generated site files
-match their generators; repeated generation is byte-identical. Normalizing Xcode's
-list/string formatting showed that the only effective project changes are removal
-of the two target-level team assignments. The fresh simulator suite passed 99 unit
+`make site check` passes, including the unchanged public-source audit and
+all 14 tooling regressions. The fresh simulator suite passed 99 unit
 tests and two UI tests, with three expected external-sender skips. Simulator and
 unsigned/signed Release archive logs contain zero compiler warnings or errors.
 

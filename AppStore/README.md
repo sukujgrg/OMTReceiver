@@ -12,19 +12,19 @@ completed local checks and artifact locations.
 
 ## Source and local checks
 
-`VERSION` is the marketing-version source; `BUILD_NUMBER` is the default numeric
-build. Version 1.0.0 (5) has been uploaded for internal TestFlight testing.
-Advance the build number for the next App Store Connect upload; do not reuse a
-previously uploaded version/build.
+`Config/Version.xcconfig` is the source for `MARKETING_VERSION` and the default
+local `CURRENT_PROJECT_VERSION` (Xcode Cloud overrides the build number with its
+own incrementing counter). Advance the version or build number for the next App
+Store Connect upload; do not reuse a previously uploaded version/build.
 
 ```sh
-make project site check
+make site check
 make test
 make archive-unsigned
 python3 scripts/validate_distribution.py --archive build/AppStore/ARCHIVE/OMTReceiver.xcarchive
 ```
 
-`make project` regenerates the native Xcode app/test targets. `make site` builds
+`OMTReceiver.xcodeproj` is maintained directly in Xcode. `make site` builds
 public pages from the same policy/help text bundled in the app. Checked-in tvOS
 icons do not require design tools to build. The .icon design companion remains
 editable in Icon Composer; tvOS compiles the four rectangular image-stack layers.
@@ -40,8 +40,7 @@ The minimum SDK guidance was checked against [Apple's current requirements](http
 Set your development team in the ignored file `Config/Signing.local.xcconfig`
 with `DEVELOPMENT_TEAM =` followed by your own team identifier. The checked-in
 Signing.xcconfig includes this local override for both Debug and Release.
-Keep team assignments out of the generated project so `make project` preserves
-reproducible public settings. Keep certificates, private keys, provisioning
+Keep team assignments out of `project.pbxproj` so public settings stay clean. Keep certificates, private keys, provisioning
 profiles and App Store Connect authentication keys outside Git.
 
 ```sh

@@ -1,7 +1,4 @@
-.PHONY: build test project check site archive archive-unsigned
-
-project:
-	python3 scripts/generate_project.py
+.PHONY: build test check site archive archive-unsigned
 
 build:
 	xcodebuild -project OMTReceiver.xcodeproj -scheme OMTReceiver \

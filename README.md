@@ -19,7 +19,6 @@ TV 4K's A10X. No package manager, .NET runtime or external tvOS SDK is needed.
 ```sh
 make build   # unsigned Release build; no physical TV needed
 make test    # unit tests and native simulator UI checks
-make project # regenerate the checked-in native application/test project
 ```
 
 The tvOS simulator and Apple TV SDK must be installed in Xcode. The project

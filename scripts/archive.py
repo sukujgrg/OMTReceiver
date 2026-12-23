@@ -9,20 +9,30 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+def load_version_config():
+    values = {}
+    for line in (ROOT/'Config/Version.xcconfig').read_text().splitlines():
+        line = line.split('//', 1)[0].strip()
+        if '=' in line:
+            key, value = line.split('=', 1)
+            values[key.strip()] = value.strip()
+    return values.get('MARKETING_VERSION', ''), values.get('CURRENT_PROJECT_VERSION', '')
+
+
 p = argparse.ArgumentParser(description=__doc__)
 commands = p.add_subparsers(dest='command', required=True)
 a = commands.add_parser('archive')
 a.add_argument('--unsigned', action='store_true', help='Local packaging/CI only; cannot be submitted')
 a.add_argument('--output', type=Path)
-a.add_argument('--build-number', help='Override BUILD_NUMBER for this archive')
+a.add_argument('--build-number', help='Override CURRENT_PROJECT_VERSION for this archive')
 a.add_argument('--team-id', help='Otherwise use Config/Signing.local.xcconfig')
 e = commands.add_parser('export')
 e.add_argument('archive', type=Path)
 e.add_argument('--output', type=Path, required=True)
 args = p.parse_args()
 if args.command == 'archive':
-    version = (ROOT/'VERSION').read_text().strip()
-    build = args.build_number or (ROOT/'BUILD_NUMBER').read_text().strip()
+    version, default_build = load_version_config()
+    build = args.build_number or default_build
     if not re.fullmatch(r'[1-9][0-9]*', build): p.error('Build number must be a positive integer')
     if args.team_id and not re.fullmatch(r'[A-Z0-9]{10}', args.team_id): p.error('Invalid team ID')
     mode = 'unsigned' if args.unsigned else 'signed'

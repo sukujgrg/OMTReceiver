@@ -33,11 +33,20 @@ def validate_privacy(value):
     }, 'Required-reason declarations do not match the audited app')
 
 
+def load_version_config():
+    values = {}
+    for line in (ROOT/'Config/Version.xcconfig').read_text().splitlines():
+        line = line.split('//', 1)[0].strip()
+        if '=' in line:
+            key, value = line.split('=', 1)
+            values[key.strip()] = value.strip()
+    return values.get('MARKETING_VERSION', ''), values.get('CURRENT_PROJECT_VERSION', '')
+
+
 def validate_source():
-    version = (ROOT/'VERSION').read_text().strip()
-    build = (ROOT/'BUILD_NUMBER').read_text().strip()
-    require(re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', version), 'Invalid VERSION')
-    require(re.fullmatch(r'[1-9][0-9]*', build), 'Invalid BUILD_NUMBER')
+    version, build = load_version_config()
+    require(re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', version), 'Invalid MARKETING_VERSION in Config/Version.xcconfig')
+    require(re.fullmatch(r'[1-9][0-9]*', build), 'Invalid CURRENT_PROJECT_VERSION in Config/Version.xcconfig')
     validate_privacy(load_plist(ROOT/'OMTReceiver/PrivacyInfo.xcprivacy'))
     require(load_plist(ROOT/'OMTReceiver/Info.plist').get('ITSAppUsesNonExemptEncryption') is False, 'Encryption declaration missing')
     notices = (ROOT/'OMTReceiver/Resources/ThirdPartyNotices.txt').read_text()
@@ -90,7 +99,8 @@ def validate_app(app, distribution=False):
     require(info.get('CFBundlePackageType') == 'APPL', 'Not an application bundle')
     require(info.get('UIDeviceFamily') == [3], 'Not a tvOS-only application')
     require(info.get('CFBundleSupportedPlatforms') == ['AppleTVOS'], 'Not a device tvOS build')
-    require(info.get('CFBundleShortVersionString') == (ROOT/'VERSION').read_text().strip(), 'Archive version differs from VERSION')
+    version, _ = load_version_config()
+    require(info.get('CFBundleShortVersionString') == version, 'Archive version differs from Config/Version.xcconfig')
     require(re.fullmatch(r'[1-9][0-9]*', info.get('CFBundleVersion','')), 'Invalid archive build number')
     sdk = re.search(r'appletvos([0-9]+)', info.get('DTSDKName',''))
     require(sdk and int(sdk[1]) >= 26, 'Archive must use tvOS SDK 26 or later')
