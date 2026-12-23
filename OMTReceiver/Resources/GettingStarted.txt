@@ -10,14 +10,26 @@ While on air, the HDMI output is a clean feed with no overlays or status badges,
 
 OMT Receiver distinguishes three non-video states:
 - Holding (automatic on source loss): outputs clean blank black with no overlays, keeps the Apple TV awake, and retries the same source automatically until it returns.
-- Black (intentional clean-feed park): clears program tally, disconnects with no source, outputs clean blank black with no overlays, keeps the Apple TV awake, and does not auto-retry. Choose Black in the main panel or from Companion; press Back on the Siri Remote to open the main panel again.
-- Disconnect (Off Air): clears program tally, stops reception, shows the main panel on screen, and allows the Apple TV to sleep when no Companion control client is connected.
+- Black (intentional clean-feed park): clears program tally, disconnects with no source, outputs clean blank black with no overlays, keeps the Apple TV awake, and does not auto-retry. Choose Black in the main panel or via the Control API; press Back on the Siri Remote to open the main panel again.
+- Disconnect (Off Air): clears program tally, stops reception, shows the main panel on screen, and allows the Apple TV to sleep when no Control API client is connected.
 
 In the main panel, Reconnect retries the active source. Requested quality is a suggestion to the sender, which may use another quality for its connected receivers.
 
-While OMT Receiver is in the foreground, it also runs an unauthenticated local HTTP and SSE control server (default TCP port 6490) for Bitfocus Companion on the same studio network. The Apple TV's active local address and port appear in the footer of the main panel.
-
 If there is no picture, confirm the sender is running, both devices can communicate, and local-network permission is allowed. The manual address must include the sender's port. If playback is uneven, test Ethernet and a lower sender rate. To display 60 unique pictures per second, the Apple TV HDMI output must also use a suitable refresh rate.
+
+Control API & Bitfocus Companion
+While OMT Receiver is in the foreground, it runs an unauthenticated local HTTP and Server-Sent Events (SSE) Control API on TCP port 6490 for Bitfocus Companion, hardware control decks, and studio automation on the same network. The Apple TV's active address and port appear as Control API in the footer of the main panel.
+
+HTTP/SSE endpoints:
+- GET /api/v1/status — current program state, active source, and mute status
+- GET /api/v1/events — live SSE state stream for tally and feedback
+- POST /api/v1/cut — cut to a source with JSON {"source":"..."} (ID, name, or host:port)
+- POST /api/v1/black — cut to clean black
+- POST /api/v1/disconnect — disconnect (Off Air)
+- POST /api/v1/mute — set or toggle mute with JSON {"muted":true|false} or {}
+
+For Bitfocus Companion 5.1+, a companion module provides Cut to OMT Source, Cut to Black, Disconnect Program Bus, and Set Audio Mute actions, program-state and tally feedbacks, and status variables. Download the latest omtreceiver-*.tgz package from GitHub Releases and import it in Companion Web UI (Modules → Import module package):
+https://github.com/sukujgrg/OMTReceiver/releases/latest
 
 Support
 https://sukujgrg.github.io/OMTReceiver/support.html

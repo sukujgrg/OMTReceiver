@@ -80,4 +80,4 @@ jobs:
           tgz="companion-module-omtreceiver/omtreceiver-${version}.tgz"
           gh release create "$TAG_NAME" "$tgz" \
             --title "Companion Module v${version}" \
-            --generate-notes
+            --notes ""

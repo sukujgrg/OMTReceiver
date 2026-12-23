@@ -210,15 +210,15 @@ struct ReceiverRootView: View {
                 Spacer()
                 if let port = controlServer.listeningPort {
                     let host = controlServer.localAddress ?? "this Apple TV"
-                    Text("Companion control: \(host):\(String(port))")
+                    Text("Control API: \(host):\(String(port))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("companion-control-address")
+                        .accessibilityIdentifier("control-api-address")
                 } else if controlServer.isWaitingQuietly {
-                    Text("Companion control: waiting for local network…")
+                    Text("Control API: waiting for local network…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("companion-control-waiting")
+                        .accessibilityIdentifier("control-api-waiting")
                 }
             }
         }
